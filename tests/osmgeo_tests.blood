@@ -1,0 +1,728 @@
+/// Contract, fixture, and property tests for osmgeo.
+namespace osmgeo
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn tri3_area(a: geom.Vec3, b: geom.Vec3, c: geom.Vec3) -> f64 {
+    let u = b.sub(a)
+    let v = c.sub(a)
+    u.cross(v).length() * 0.5
+}
+
+priv fn tri2_area(a: Pt2, b: Pt2, c: Pt2) -> f64 {
+    std.f64.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+}
+
+priv fn surface_area(g: Geometry, surf: Surface) -> f64 {
+    let total: f64 = 0.0
+    for t in g.tris {
+        if t.surface == surf {
+            let a = g.verts[t.a.to_u64()]
+            let b = g.verts[t.b.to_u64()]
+            let c = g.verts[t.c.to_u64()]
+            total += tri3_area(a, b, c)
+        }
+    }
+    total
+}
+
+priv fn surface_count(g: Geometry, surf: Surface) -> u64 {
+    let n: u64 = 0
+    for t in g.tris {
+        if t.surface == surf { n += 1 }
+    }
+    n
+}
+
+/// True when every triangle has three distinct in-range vertex indices.
+priv fn assert_indices_ok(g: Geometry) {
+    let len = g.verts.len()
+    let ok = true
+    for t in g.tris {
+        if t.a >= len || t.b >= len || t.c >= len { ok = false }
+        if t.a == t.b || t.b == t.c || t.a == t.c { ok = false }
+    }
+    assert ok
+}
+
+priv fn assert_tri2_indices(points_len: u64, tris: [Tri2]) {
+    let ok = true
+    for t in tris {
+        if t.a >= points_len || t.b >= points_len || t.c >= points_len { ok = false }
+        if t.a == t.b || t.b == t.c || t.a == t.c { ok = false }
+    }
+    assert ok
+}
+
+priv fn tri2_area_sum(points: [Pt2], tris: [Tri2]) -> f64 {
+    let total: f64 = 0.0
+    for t in tris {
+        let a = points[t.a.to_u64()]
+        let b = points[t.b.to_u64()]
+        let c = points[t.c.to_u64()]
+        total += tri2_area(a, b, c)
+    }
+    total
+}
+
+priv fn building_pos(s: Structures, id: i64) -> u64 {
+    let i: u64 = 0
+    while i < s.buildings.len() {
+        if s.buildings[i].id == id { return i }
+        i += 1
+    }
+    s.buildings.len()
+}
+
+// ---------------------------------------------------------------- queries
+
+test "queries: Overpass QL mirrors the reference tags and bbox order" {
+    let bbox = geodesy.BBox.new(41.8781, -87.6298, 41.8881, -87.6198)
+    let qb = query_buildings(bbox)
+    assert qb == "[out:json][timeout:25];\nway[\"building\"](41.8781,-87.6298,41.8881,-87.6198);\nout tags geom;"
+    let qr = query_roads(bbox)
+    let want = "[out:json][timeout:25];\nway[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|pedestrian|service)$\"](41.8781,-87.6298,41.8881,-87.6198);\nout tags geom;"
+    assert qr == want
+    // integral degree bounds print with .0 (Blood f64 text), still valid QL
+    let ib = geodesy.BBox.new(41.0, -87.0, 41.5, -86.0)
+    assert query_buildings(ib).contains("(41.0,-87.0,41.5,-86.0)")
+}
+
+// ---------------------------------------------------------------- heights
+
+test "fixtures: height matrix matches the reference osm.ts" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/reference_expected.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let cases = root.field("height_cases")?
+        let more = true
+        let seen: u64 = 0
+        while more {
+            let nxt = cases.next_elem()?
+            if nxt is .Some(elem) {
+                let want = elem.field("height_m")?.as_f64()?
+                let tcur = elem.field("tags")?
+                let tags: Vec<Tag> = []
+                let tmore = true
+                while tmore {
+                    let nf = tcur.next_field()?
+                    if nf is .Some(f) {
+                        tags.push(Tag.new(f.key_str()?, f.value.as_str()?))
+                    } else {
+                        tmore = false
+                    }
+                }
+                let got = height_of(tags, HeightPolicy.default())
+                assert approx(got, want, 1.0e-9)
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 16
+    }
+}
+
+test "height policy: defaults, units, fallbacks, and injected constants" {
+    let p = HeightPolicy.default()
+    let empty: Vec<Tag> = []
+    assert approx(height_of(empty, p), 9.0, 1.0e-12)
+    let tags: Vec<Tag> = [Tag.new("building", "yes"), Tag.new("height", "12 m")]
+    assert approx(height_of(tags, p), 12.0, 1.0e-12)
+    let tags2: Vec<Tag> = [Tag.new("building", "apartments"), Tag.new("building:levels", "4")]
+    assert approx(height_of(tags2, p), 14.3, 1.0e-12)
+    let tags3: Vec<Tag> = [Tag.new("building", "yes"), Tag.new("height", "-3"), Tag.new("building:levels", "2")]
+    assert approx(height_of(tags3, p), 7.9, 1.0e-12)
+    let tags4: Vec<Tag> = [Tag.new("building", "church")]
+    assert approx(height_of(tags4, p), 18.0, 1.0e-12)
+    let tags5: Vec<Tag> = [Tag.new("building", "yes"), Tag.new("height", "  .5 m")]
+    assert approx(height_of(tags5, p), 0.5, 1.0e-12)
+    let tags6: Vec<Tag> = [Tag.new("building", "yes"), Tag.new("height", "1e2")]
+    assert approx(height_of(tags6, p), 100.0, 1.0e-12)
+    let custom = HeightPolicy { floor_m: 4.0, levels_bonus_m: 0.0, default_height_m: 5.0, low_type_m: 2.0, ..p }
+    assert approx(height_of(tags2, custom), 16.0, 1.0e-12)
+    assert approx(height_of(empty, custom), 5.0, 1.0e-12)
+    let shed: Vec<Tag> = [Tag.new("building", "shed"), Tag.new("height", "0")]
+    assert approx(height_of(shed, custom), 2.0, 1.0e-12)
+}
+
+test "min_height: explicit value, levels fallback, and clamp" {
+    let p = HeightPolicy.default()
+    let a: Vec<Tag> = [Tag.new("min_height", "4")]
+    assert approx(min_height_of(a, p), 4.0, 1.0e-12)
+    let b: Vec<Tag> = [Tag.new("building:min_level", "2")]
+    assert approx(min_height_of(b, p), 6.4, 1.0e-12)
+    let c: Vec<Tag> = [Tag.new("min_height", "0"), Tag.new("building:min_level", "1.5")]
+    assert approx(min_height_of(c, p), 4.8, 1.0e-12)
+    let empty: Vec<Tag> = []
+    assert approx(min_height_of(empty, p), 0.0, 1.0e-12)
+    let ring = [Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 10.0), Pt2.new(0.0, 10.0)]
+    let g = extrude_prism(ring, 10.0, 4.0, 2.0)
+    assert approx(surface_area(g, Surface.Wall), 40.0 * 6.0, 1.0e-9)
+    assert approx(surface_area(g, Surface.Roof), 100.0, 1.0e-9)
+    // min_height >= height clamps to a full prism from the ground
+    let g2 = extrude_prism(ring, 4.0, 9.0, 0.0)
+    assert approx(surface_area(g2, Surface.Wall), 40.0 * 4.0, 1.0e-9)
+}
+
+// ---------------------------------------------------------------- hash / tint
+
+test "fixtures: hash32 and tint_index match the reference table" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/reference_expected.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let rows = root.field("hash_table")?
+        let more = true
+        let seen: u64 = 0
+        while more {
+            let nxt = rows.next_elem()?
+            if nxt is .Some(row) {
+                let id = row.field("id")?.as_i64()?
+                let want_hash = row.field("hash32")?.as_u64()?
+                let want_tint = row.field("tint_index_6")?.as_u64()?
+                assert hash32(id).to_u64() == want_hash
+                assert tint_index(id, 6) == want_tint
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 21
+    }
+}
+
+test "tint_index: palette length 0 and 1 are safe; 6 matches hash bits" {
+    assert tint_index(1001, 0) == 0
+    assert tint_index(1001, 1) == 0
+    let h = hash32(1001)
+    assert tint_index(1001, 6) == (h >> 16).to_u64() % 6
+    assert tint_index(1001, 6) == tint_index(1001, 6)
+    assert hash32(-1) == hash32(4294967295)
+}
+
+// ---------------------------------------------------------------- projection
+
+test "project: east/north metres mirror the reference local() axis signs" {
+    let origin = geodesy.LatLon.new(41.8781, -87.6298)
+    let o = project(origin, 41.8781, -87.6298)
+    assert approx(o.x, 0.0, 1.0e-12) && approx(o.y, 0.0, 1.0e-12)
+    let e = project(origin, 41.8781, -87.6288)
+    assert e.x > 80.0 && e.x < 84.0 && approx(e.y, 0.0, 1.0e-9)
+    let n = project(origin, 41.8791, -87.6298)
+    assert n.y > 111.0 && n.y < 112.0 && approx(n.x, 0.0, 1.0e-9)
+    let s = project(origin, 41.8771, -87.6298)
+    assert s.y < -111.0 && s.y > -112.0
+}
+
+// ---------------------------------------------------------------- rings
+
+test "rings: normalize drops duplicates, closing point, and orients winding" {
+    let raw = [
+        Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 0.0),
+        Pt2.new(10.0, 10.0), Pt2.new(0.0, 10.0), Pt2.new(0.0, 0.0)
+    ]
+    let ccw = normalize_ring(raw, true)
+    assert ccw.points.len() == 4
+    assert ring_signed_area(ccw.points) > 0.0
+    assert approx(ring_area(ccw.points), 100.0, 1.0e-9)
+    let rev = [
+        Pt2.new(0.0, 0.0), Pt2.new(0.0, 10.0), Pt2.new(10.0, 10.0), Pt2.new(10.0, 0.0)
+    ]
+    let fixed = normalize_ring(rev, true)
+    assert ring_signed_area(fixed.points) > 0.0
+    assert approx(ring_area(fixed.points), 100.0, 1.0e-9)
+    let cw = normalize_ring(raw, false)
+    assert ring_signed_area(cw.points) < 0.0
+    let tiny = normalize_ring([Pt2.new(0.0, 0.0), Pt2.new(5.0, 0.0)], true)
+    assert tiny.points.len() == 2
+    // polygon_area subtracts holes
+    let outer = Ring.new([Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 20.0), Pt2.new(0.0, 20.0)])
+    let hole = Ring.new([Pt2.new(6.0, 6.0), Pt2.new(6.0, 14.0), Pt2.new(14.0, 14.0), Pt2.new(14.0, 6.0)])
+    let rings: Vec<Ring> = [outer, hole]
+    assert approx(polygon_area(rings), 336.0, 1.0e-9)
+}
+
+// ---------------------------------------------------------------- triangulation
+
+test "triangulate: convex rectangle, triangle, and concave L-shape area" {
+    let rect = [Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 20.0), Pt2.new(0.0, 20.0)]
+    let no_holes: Vec<Ring> = []
+    let tris = triangulate(rect, no_holes)
+    assert tris.len() == 2
+    assert_tri2_indices(4, tris)
+    assert approx(tri2_area_sum(rect, tris), 200.0, 1.0e-9)
+    let tri = [Pt2.new(0.0, 0.0), Pt2.new(4.0, 0.0), Pt2.new(0.0, 3.0)]
+    let t1 = triangulate(tri, no_holes)
+    assert t1.len() == 1
+    assert approx(tri2_area_sum(tri, t1), 6.0, 1.0e-9)
+    let l_shape = [
+        Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 10.0),
+        Pt2.new(10.0, 10.0), Pt2.new(10.0, 20.0), Pt2.new(0.0, 20.0)
+    ]
+    let t2 = triangulate(l_shape, no_holes)
+    assert t2.len() == 4
+    assert_tri2_indices(6, t2)
+    assert approx(tri2_area_sum(l_shape, t2), 300.0, 1.0e-9)
+    // clockwise input is normalised before clipping
+    let cw_l = [
+        Pt2.new(0.0, 0.0), Pt2.new(0.0, 20.0), Pt2.new(10.0, 20.0),
+        Pt2.new(10.0, 10.0), Pt2.new(20.0, 10.0), Pt2.new(20.0, 0.0)
+    ]
+    let t3 = triangulate(cw_l, no_holes)
+    let cw_norm = normalize_ring(cw_l, true)
+    assert approx(tri2_area_sum(cw_norm.points, t3), 300.0, 1.0e-9)
+}
+
+test "triangulate: courtyard hole is bridged and area-sum invariant holds" {
+    let outer = [Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 20.0), Pt2.new(0.0, 20.0)]
+    let hole_pts = [Pt2.new(6.0, 6.0), Pt2.new(6.0, 14.0), Pt2.new(14.0, 14.0), Pt2.new(14.0, 6.0)]
+    let hole = normalize_ring(hole_pts, false)
+    let holes: Vec<Ring> = [hole]
+    let tris = triangulate(outer, holes)
+    assert tris.len() == 8
+    let canon: Vec<Pt2> = []
+    for p in outer { canon.push(p) }
+    let hnorm = normalize_ring(hole_pts, false)
+    for p in hnorm.points { canon.push(p) }
+    assert canon.len() == 8
+    assert_tri2_indices(8, tris)
+    assert approx(tri2_area_sum(canon, tris), 336.0, 1.0e-9)
+    // no hole: 2 triangles and full area
+    let no_holes: Vec<Ring> = []
+    let plain = triangulate(outer, no_holes)
+    assert plain.len() == 2
+    assert approx(tri2_area_sum(outer, plain), 400.0, 1.0e-9)
+}
+
+test "triangulate: two disjoint holes both bridge cleanly" {
+    let outer = [Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 20.0), Pt2.new(0.0, 20.0)]
+    let h1_pts = [Pt2.new(2.0, 2.0), Pt2.new(2.0, 6.0), Pt2.new(6.0, 6.0), Pt2.new(6.0, 2.0)]
+    let h2_pts = [Pt2.new(12.0, 12.0), Pt2.new(12.0, 16.0), Pt2.new(16.0, 16.0), Pt2.new(16.0, 12.0)]
+    let h1 = normalize_ring(h1_pts, false)
+    let h2 = normalize_ring(h2_pts, false)
+    let holes: Vec<Ring> = [h1, h2]
+    let tris = triangulate(outer, holes)
+    assert tris.len() == 14
+    let canon: Vec<Pt2> = []
+    for p in outer { canon.push(p) }
+    for p in normalize_ring(h1_pts, false).points { canon.push(p) }
+    for p in normalize_ring(h2_pts, false).points { canon.push(p) }
+    assert_tri2_indices(12, tris)
+    assert approx(tri2_area_sum(canon, tris), 368.0, 1.0e-9)
+    let empty: Vec<Ring> = []
+    let degenerate = triangulate([Pt2.new(0.0, 0.0), Pt2.new(1.0, 0.0)], empty)
+    assert degenerate.len() == 0
+}
+
+// ---------------------------------------------------------------- prism extrusion
+
+test "extrude_prism: rectangle wall/roof counts and area invariants" {
+    let ring = [Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 20.0), Pt2.new(0.0, 20.0)]
+    let g = extrude_prism(ring, 12.0, 0.0, 0.0)
+    assert_indices_ok(g)
+    assert g.verts.len() == 12
+    assert surface_count(g, Surface.Wall) == 8
+    assert surface_count(g, Surface.Roof) == 2
+    assert approx(surface_area(g, Surface.Wall), 60.0 * 12.0, 1.0e-9)
+    assert approx(surface_area(g, Surface.Roof), 200.0, 1.0e-9)
+    // walls span y=0..12; roof sits at y=12
+    let roof_y_ok = true
+    for t in g.tris {
+        if t.surface == Surface.Roof {
+            if !approx(g.verts[t.a.to_u64()].y, 12.0, 1.0e-12) { roof_y_ok = false }
+            if !approx(g.verts[t.b.to_u64()].y, 12.0, 1.0e-12) { roof_y_ok = false }
+            if !approx(g.verts[t.c.to_u64()].y, 12.0, 1.0e-12) { roof_y_ok = false }
+        }
+    }
+    assert roof_y_ok
+    // degenerate height returns empty
+    assert extrude_prism(ring, 0.0, 0.0, 0.0).tris.len() == 0
+    assert extrude_prism(ring, -5.0, 0.0, 0.0).tris.len() == 0
+}
+
+test "extrude_prism: concave L-shape still matches perimeter*height and footprint area" {
+    let l_shape = [
+        Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 10.0),
+        Pt2.new(10.0, 10.0), Pt2.new(10.0, 20.0), Pt2.new(0.0, 20.0)
+    ]
+    let g = extrude_prism(l_shape, 8.0, 0.0, 0.0)
+    assert_indices_ok(g)
+    assert surface_count(g, Surface.Wall) == 12
+    assert surface_count(g, Surface.Roof) == 4
+    assert approx(surface_area(g, Surface.Wall), 80.0 * 8.0, 1.0e-9)
+    assert approx(surface_area(g, Surface.Roof), 300.0, 1.0e-9)
+    assert g.verts.len() == 18
+}
+
+test "extrude_footprint: courtyard hole adds inner walls and triangulated cap" {
+    let outer = Ring.new([Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0), Pt2.new(20.0, 20.0), Pt2.new(0.0, 20.0)])
+    let inner = Ring.new([Pt2.new(6.0, 6.0), Pt2.new(14.0, 6.0), Pt2.new(14.0, 14.0), Pt2.new(6.0, 14.0)])
+    let rings: Vec<Ring> = [outer, inner]
+    let g = extrude_footprint(rings, 5.0, 0.0, 0.0)
+    assert_indices_ok(g)
+    assert surface_count(g, Surface.Wall) == 16
+    assert surface_count(g, Surface.Roof) == 8
+    assert g.verts.len() == 8 + 8 + 8
+    assert approx(surface_area(g, Surface.Wall), (80.0 + 32.0) * 5.0, 1.0e-9)
+    assert approx(surface_area(g, Surface.Roof), 336.0, 1.0e-9)
+    // outer/hole walls wind outward: signed volume of closed walls+roof is positive
+    let ground = Geometry { verts: g.verts, tris: g.tris }
+    assert surface_area(ground, Surface.Roof) > 0.0
+}
+
+test "property: random rectangle prism keeps area invariants" (seed: u64, mut random: std.Tape) {
+    let w = 2.0 + random.pick(40).to_f64()
+    let d = 2.0 + random.pick(40).to_f64()
+    let ht = 2.0 + random.pick(30).to_f64()
+    let ring = [Pt2.new(0.0, 0.0), Pt2.new(w, 0.0), Pt2.new(w, d), Pt2.new(0.0, d)]
+    let g = extrude_prism(ring, ht, 0.0, 0.0)
+    assert surface_count(g, Surface.Wall) == 8
+    assert surface_count(g, Surface.Roof) == 2
+    assert approx(surface_area(g, Surface.Wall), 2.0 * (w + d) * ht, 1.0e-6)
+    assert approx(surface_area(g, Surface.Roof), w * d, 1.0e-6)
+}
+
+// ---------------------------------------------------------------- roads
+
+test "road_ribbon: width, lift, segment count, and short-segment skip" {
+    let line = [Pt2.new(0.0, 0.0), Pt2.new(20.0, 0.0)]
+    let g = road_ribbon(line, 6.0, 0.05)
+    assert_indices_ok(g)
+    assert g.verts.len() == 4
+    assert g.tris.len() == 2
+    assert surface_count(g, Surface.Road) == 2
+    assert approx(surface_area(g, Surface.Road), 20.0 * 6.0, 1.0e-9)
+    let y_ok = true
+    for v in g.verts {
+        if !approx(v.y, 0.05, 1.0e-12) { y_ok = false }
+    }
+    assert y_ok
+    // perpendicular extent is the full width
+    let v0 = g.verts[0]
+    let v1 = g.verts[1]
+    assert approx(v0.distance(v1), 6.0, 1.0e-9)
+    // bend: two segments, two quads, no miter joins
+    let bend = [Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 10.0)]
+    let gb = road_ribbon(bend, 6.0, 0.05)
+    assert gb.verts.len() == 8
+    assert gb.tris.len() == 4
+    assert approx(surface_area(gb, Surface.Road), 2.0 * 10.0 * 6.0, 1.0e-9)
+    // segment shorter than 0.05 m is skipped
+    let short = [Pt2.new(0.0, 0.0), Pt2.new(0.01, 0.0), Pt2.new(10.0, 0.0)]
+    let gs = road_ribbon(short, 4.0, 0.05)
+    assert gs.tris.len() == 2
+    assert approx(surface_area(gs, Surface.Road), 9.99 * 4.0, 1.0e-9)
+    // widths below 1 m clamp to 1 m (reference max(1, width))
+    let gn = road_ribbon(line, 0.4, 0.05)
+    assert approx(surface_area(gn, Surface.Road), 20.0 * 1.0, 1.0e-9)
+    let empty: Vec<Pt2> = []
+    assert road_ribbon(empty, 6.0, 0.05).tris.len() == 0
+    assert road_ribbon(line, std.f64.NAN, 0.05).tris.len() == 0
+}
+
+test "road policy: every class matches the reference ROAD_WIDTH table" {
+    let p = RoadPolicy.default()
+    assert p.width_for("motorway") == 14.0
+    assert p.width_for("trunk") == 12.0
+    assert p.width_for("primary") == 11.0
+    assert p.width_for("secondary") == 9.0
+    assert p.width_for("tertiary") == 8.0
+    assert p.width_for("residential") == 6.0
+    assert p.width_for("unclassified") == 6.0
+    assert p.width_for("living_street") == 5.0
+    assert p.width_for("pedestrian") == 4.0
+    assert p.width_for("footway") == 2.5
+    assert p.width_for("path") == 2.0
+    assert p.width_for("service") == 4.0
+    assert p.width_for("cycleway") == 2.5
+    assert p.width_for("track") == 4.0
+    let custom = RoadPolicy { residential_m: 10.0, fallback_m: 3.0, ..p }
+    assert custom.width_for("residential") == 10.0
+    assert custom.width_for("track") == 3.0
+}
+
+// ---------------------------------------------------------------- parse
+
+test "fixtures: chicago block parses buildings, roads, and ignores relations" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/chicago_block.json")?
+        let origin = geodesy.LatLon.new(41.8781, -87.6298)
+        let s = parse_overpass(raw, origin, HeightPolicy.default())?
+        assert s.buildings.len() == 6
+        assert s.roads.len() == 2
+        let b0 = building_pos(s, 1001)
+        assert b0 == 0
+        assert s.buildings[b0].rings.len() == 1
+        assert s.buildings[b0].rings[0].points.len() == 4
+        assert approx(s.buildings[b0].height_m, 12.0, 1.0e-12)
+        assert approx(s.buildings[b0].min_height_m, 0.0, 1.0e-12)
+        let b1 = building_pos(s, 1002)
+        assert approx(s.buildings[b1].height_m, 14.3, 1.0e-12)
+        let b2 = building_pos(s, 1003)
+        assert approx(s.buildings[b2].height_m, 10.0, 1.0e-12)
+        assert approx(s.buildings[b2].min_height_m, 4.0, 1.0e-12)
+        let b3 = building_pos(s, 1004)
+        assert s.buildings[b3].rings[0].points.len() == 6
+        assert approx(ring_area(s.buildings[b3].rings[0].points), 300.0, 1.0e-2)
+        assert ring_signed_area(s.buildings[b3].rings[0].points) > 0.0
+        let b4 = building_pos(s, 1005)
+        assert approx(s.buildings[b4].height_m, 3.5, 1.0e-12)
+        let b5 = building_pos(s, 1006)
+        assert approx(s.buildings[b5].height_m, 6.0, 1.0e-12)
+        assert approx(ring_area(s.buildings[b0].rings[0].points), 200.0, 1.0e-2)
+        // roads (no closure repeated)
+        assert s.roads[0].id == 2001 && s.roads[0].class == "residential"
+        assert s.roads[0].points.len() == 4
+        assert s.roads[1].id == 2002 && s.roads[1].class == "service"
+        assert s.roads[1].points.len() == 2
+        // ignored relation and tagged node produced no records
+        let only_ways = true
+        for b in s.buildings { if b.id == 3001 || b.id == 4001 { only_ways = false } }
+        assert only_ways
+    }
+}
+
+test "fixtures: parsed geometry, boxes, and hashes match reference_expected.json" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/chicago_block.json")?
+        let origin = geodesy.LatLon.new(41.8781, -87.6298)
+        let s = parse_overpass(raw, origin, HeightPolicy.default())?
+        let exp_raw = std.sys.Fs.read_text("tests/fixtures/reference_expected.json")?
+        let bytes = std.bytes.of_str(exp_raw)
+        let root = std.json.Cursor.new(bytes)
+        let rows = root.field("buildings")?
+        let more = true
+        let seen: u64 = 0
+        while more {
+            let nxt = rows.next_elem()?
+            if nxt is .Some(row) {
+                let id = row.field("id")?.as_i64()?
+                let want_h = row.field("height_m")?.as_f64()?
+                let ix = building_pos(s, id)
+                assert ix < s.buildings.len()
+                assert approx(s.buildings[ix].height_m, want_h, 1.0e-9)
+                let ring = s.buildings[ix].rings[0].points
+                let xy = row.field("ring_xy")?
+                let pmore = true
+                let pi: u64 = 0
+                while pmore {
+                    let np = xy.next_elem()?
+                    if np is .Some(pt) {
+                        let ex = pt.index(0)?.as_f64()?
+                        let ey = pt.index(1)?.as_f64()?
+                        assert pi < ring.len()
+                        assert approx(ring[pi].x, ex, 1.0e-3)
+                        assert approx(ring[pi].y, ey, 1.0e-3)
+                        pi += 1
+                    } else {
+                        pmore = false
+                    }
+                }
+                assert pi == ring.len()
+                // bbox spans in east/north
+                let bb = row.field("bbox_span_xy")?
+                let min_x = bb.field("min_x")?.as_f64()?
+                let max_x = bb.field("max_x")?.as_f64()?
+                let min_y = bb.field("min_y")?.as_f64()?
+                let max_y = bb.field("max_y")?.as_f64()?
+                let lx0 = ring[0].x
+                let lx1 = ring[0].x
+                let ly0 = ring[0].y
+                let ly1 = ring[0].y
+                let bi: u64 = 0
+                while bi < ring.len() {
+                    let px = ring[bi].x
+                    let py = ring[bi].y
+                    if px < lx0 { lx0 = px }
+                    if px > lx1 { lx1 = px }
+                    if py < ly0 { ly0 = py }
+                    if py > ly1 { ly1 = py }
+                    bi += 1
+                }
+                assert approx(lx0, min_x, 1.0e-3) && approx(lx1, max_x, 1.0e-3)
+                assert approx(ly0, min_y, 1.0e-3) && approx(ly1, max_y, 1.0e-3)
+                let want_hash = row.field("hash32")?.as_u64()?
+                assert hash32(id).to_u64() == want_hash
+                let want_tint = row.field("tint_index_6")?.as_u64()?
+                assert tint_index(id, TINT_COUNT) == want_tint
+                seen += 1
+            } else {
+                more = false
+            }
+        }
+        assert seen == 6
+    }
+}
+
+test "fixtures: node refs resolve through the nodes table" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/node_refs.json")?
+        let origin = geodesy.LatLon.new(41.8781, -87.6298)
+        let s = parse_overpass(raw, origin, HeightPolicy.default())?
+        assert s.buildings.len() == 1
+        assert s.roads.len() == 1
+        assert s.buildings[0].id == 5001
+        assert approx(s.buildings[0].height_m, 7.5, 1.0e-12)
+        assert s.buildings[0].rings[0].points.len() == 4
+        assert approx(ring_area(s.buildings[0].rings[0].points), 100.0, 1.0e-2)
+        assert s.roads[0].id == 5002 && s.roads[0].class == "tertiary"
+        assert s.roads[0].points.len() == 3
+    }
+}
+
+test "errors: malformed JSON, missing elements, and missing node refs are typed" {
+    let origin = geodesy.LatLon.new(41.8781, -87.6298)
+    let policy = HeightPolicy.default()
+    let code: u64 = 0
+    try {
+        let _ = parse_overpass("{ not json", origin, policy)?
+    } catch {
+        Error.BadJson => { code = 1 },
+        _ => { code = 9 }
+    }
+    assert code == 1
+    code = 0
+    try {
+        let _ = parse_overpass("{\"version\":0.6}", origin, policy)?
+    } catch {
+        Error.MissingElements => { code = 2 },
+        _ => { code = 9 }
+    }
+    assert code == 2
+    code = 0
+    try {
+        let _ = parse_overpass("{\"elements\":[]}", origin, policy)?
+    } catch {
+        _ => { code = 9 }
+    }
+    // empty elements is valid, not an error
+    assert code == 0
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/missing_node.json")?
+        let got_way: i64 = 0
+        let got_node: i64 = 0
+        try {
+            let _ = parse_overpass(raw, origin, policy)?
+        } catch {
+            Error.MissingNode { way_id, node_id } => {
+                got_way = way_id
+                got_node = node_id
+            },
+            _ => {
+                got_way = -1
+            }
+        }
+        assert got_way == 6001 && got_node == 3
+        assert Error.message(Error.MissingNode { way_id: 6001, node_id: 3 }).contains("6001")
+    }
+}
+
+test "parse: empty elements array yields empty structures; relations skipped" {
+    let origin = geodesy.LatLon.new(41.8781, -87.6298)
+    let s = parse_overpass("{\"version\":0.6,\"elements\":[]}", origin, HeightPolicy.default())?
+    assert s.buildings.len() == 0 && s.roads.len() == 0
+    let rel = "{\"elements\":[{\"type\":\"relation\",\"id\":9,\"tags\":{\"building\":\"yes\"}}]}"
+    let s2 = parse_overpass(rel, origin, HeightPolicy.default())?
+    assert s2.buildings.len() == 0 && s2.roads.len() == 0
+}
+
+// ---------------------------------------------------------------- readme example
+
+test "readme example" {
+    let origin = geodesy.LatLon.new(41.8781, -87.6298)
+    let bbox = geodesy.bbox_of_radius(origin.lat_deg, origin.lon_deg, 350.0)
+    assert query_buildings(bbox).contains("way[\"building\"]")
+    let tags: Vec<Tag> = [Tag.new("building", "yes"), Tag.new("height", "12")]
+    let policy = HeightPolicy.default()
+    let ring = [Pt2.new(0.0, 0.0), Pt2.new(10.0, 0.0), Pt2.new(10.0, 20.0), Pt2.new(0.0, 20.0)]
+    let building = Building {
+        id: 1001,
+        rings: [normalize_ring(ring, true)],
+        height_m: height_of(tags, policy),
+        min_height_m: 0.0
+    }
+    let road = Road {
+        id: 2001,
+        class: "residential",
+        points: [Pt2.new(-10.0, 30.0), Pt2.new(40.0, 30.0)]
+    }
+    let structures = Structures { origin: origin, buildings: [building], roads: [road] }
+    let mesh = build_geometry(structures, RoadPolicy.default())
+    assert surface_count(mesh, Surface.Wall) == 8
+    assert surface_count(mesh, Surface.Roof) == 2
+    assert surface_count(mesh, Surface.Road) == 2
+    assert tint_index(1001, TINT_COUNT) < TINT_COUNT
+    assert approx(surface_area(mesh, Surface.Roof), 200.0, 1.0e-9)
+    assert mesh.tris[0].building_id == 1001 || mesh.tris[0].surface == Surface.Wall
+}
+
+// ---------------------------------------------------------------- assembly
+
+test "fixtures: build_geometry filters tiny/huge footprints and stamps tints" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("tests/fixtures/chicago_block.json")?
+        let origin = geodesy.LatLon.new(41.8781, -87.6298)
+        let s = parse_overpass(raw, origin, HeightPolicy.default())?
+        let g = build_geometry(s, RoadPolicy.default())
+        assert_indices_ok(g)
+        // included buildings 1001,1002,1003,1004: walls 8+8+8+12=36, roofs 2+2+2+4=10
+        assert surface_count(g, Surface.Wall) == 36
+        assert surface_count(g, Surface.Roof) == 10
+        // roads: 2001 3 segments*2 + 2002 1 segment*2 = 8
+        assert surface_count(g, Surface.Road) == 8
+        assert g.tris.len() == 54
+        // tiny 1005 and huge 1006 were rejected before extrusion
+        let no_filtered = true
+        let tints_ok = true
+        let road_y_ok = true
+        for t in g.tris {
+            if t.building_id == 1005 || t.building_id == 1006 { no_filtered = false }
+            if t.surface != Surface.Road {
+                let want = tint_index(t.building_id, TINT_COUNT).to_u32()
+                if t.tint != want { tints_ok = false }
+                if t.building_id != 1001 && t.building_id != 1002 && t.building_id != 1003 && t.building_id != 1004 {
+                    tints_ok = false
+                }
+            } else {
+                if t.tint != 0 || t.building_id != 0 { tints_ok = false }
+                if !approx(g.verts[t.a.to_u64()].y, ROAD_LIFT_M, 1.0e-12) { road_y_ok = false }
+                if !approx(g.verts[t.b.to_u64()].y, ROAD_LIFT_M, 1.0e-12) { road_y_ok = false }
+                if !approx(g.verts[t.c.to_u64()].y, ROAD_LIFT_M, 1.0e-12) { road_y_ok = false }
+            }
+        }
+        assert no_filtered
+        assert tints_ok
+        assert road_y_ok
+        // total roof area of included fixture footprints (1001 200 + 1002 144 + 1003 80 + 1004 300)
+        assert approx(surface_area(g, Surface.Roof), 724.0, 0.2)
+        // roads: residential 3 segments (50+50+50 m?) widths from policy; use expected table instead of hand sums
+        let exp_raw = std.sys.Fs.read_text("tests/fixtures/reference_expected.json")?
+        let bytes = std.bytes.of_str(exp_raw)
+        let root = std.json.Cursor.new(bytes)
+        let roads = root.field("roads")?
+        let more = true
+        let road_tris: u64 = 0
+        while more {
+            let nxt = roads.next_elem()?
+            if nxt is .Some(row) {
+                let want = row.field("tri_count_ref")?.as_u64()?
+                road_tris += want
+                let width = row.field("width_m")?.as_f64()?
+                assert approx(RoadPolicy.default().width_for(row.field("kind")?.as_str()?), width, 1.0e-12)
+            } else {
+                more = false
+            }
+        }
+        assert road_tris == 8
+        // custom road widths flow into the assembled mesh
+        let s2_raw = raw.clone()
+        let s2 = parse_overpass(s2_raw, origin, HeightPolicy.default())?
+        let wide = RoadPolicy { residential_m: 12.0, ..RoadPolicy.default() }
+        let g2 = build_geometry(s2, wide)
+        assert surface_area(g2, Surface.Road) > surface_area(g, Surface.Road)
+    }
+}

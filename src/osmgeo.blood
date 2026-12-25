@@ -1,0 +1,1186 @@
+/// osmgeo — pure OpenStreetMap structure geometry: Overpass QL query builders,
+/// response parsing into neutral local-metre records, injected height and road
+/// policies, ring normalisation, ear-clipping roof triangulation with hole
+/// bridges, wall/roof prism extrusion, road ribbons, and deterministic hash32
+/// palette tints. Pure library: no services, no IO, no network, no renderer.
+///
+/// Coordinates: local tangent-plane metres relative to an origin: `x` east and
+/// `y` north (`Pt2`). World geometry vertices are `geom.Vec3` with `x` east,
+/// `y` up, and `z` south (`-north`) — the same world orientation the reference
+/// buildOsmGeometry produces (`local()` returns `[x, z]` with z south,
+/// buildings stand on y=0). A renderer adapter maps `Geometry` into micro3d
+/// (or three.js); this package never imports a renderer.
+namespace osmgeo
+
+// ---------------------------------------------------------------- constants
+
+/// Length of the reference TINTS palette (six muted wall tints).
+pub const TINT_COUNT: u64 = 6
+
+/// Height of the road ribbon above the ground plane, metres (osm.ts `y = 0.05`).
+pub const ROAD_LIFT_M: f64 = 0.05
+
+priv const GEOM_EPS: f64 = 1.0e-9
+
+// ---------------------------------------------------------------- basic types
+
+/// A 2D point in local tangent-plane metres: `x` east, `y` north.
+@derive(Copy)
+pub struct Pt2 {
+    pub x: f64
+    pub y: f64
+}
+
+/// Builds a 2D local-metre point.
+pub fn Pt2.new(x: f64, y: f64) -> Pt2 { Pt2 { x: x, y: y } }
+
+/// Euclidean distance between two local points.
+pub fn Pt2.distance(a: Pt2, b: Pt2) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// A closed polygon ring of local-metre points. `points` never repeats the
+/// closing point; `Ring` values produced by `normalize_ring` also drop
+/// consecutive duplicate points and have the requested winding.
+pub struct Ring {
+    pub points: Vec<Pt2>
+}
+
+/// Builds a ring from points without validation (use `normalize_ring` to clean
+/// and orient input data).
+pub fn Ring.new(move points: Vec<Pt2>) -> Ring { Ring { points: points } }
+
+/// Number of vertices in the ring.
+pub fn Ring.len(r: Ring) -> u64 { r.points.len() }
+
+/// Unsigned area of the ring polygon, square metres.
+pub fn Ring.area(r: Ring) -> f64 { ring_area(r.points) }
+
+/// One OpenStreetMap tag key/value pair (owned text; no JSON dependency).
+pub struct Tag {
+    pub k: str
+    pub v: str
+}
+
+/// Builds a tag from two strings.
+pub fn Tag.new(k: str, v: str) -> Tag { Tag { k: k.clone(), v: v.clone() } }
+
+/// Injected height policy mirroring the reference `heightOf(tags)` plus the
+/// optional minimum-height extension (`min_height` / `building:min_level`).
+@derive(Copy)
+pub struct HeightPolicy {
+    /// Storey height in metres used for `building:levels` (reference 3.2).
+    pub floor_m: f64 = 3.2
+    /// Bonus added to `building:levels * floor_m` (reference +1.5, the roof).
+    pub levels_bonus_m: f64 = 1.5
+    /// Fallback for an untagged/unknown building (reference 9).
+    pub default_height_m: f64 = 9.0
+    /// Default for garage/garages/shed/hut (reference 3.5).
+    pub low_type_m: f64 = 3.5
+    /// Default for roof/carport (reference 3).
+    pub roof_type_m: f64 = 3.0
+    /// Default for church/cathedral (reference 18).
+    pub tall_type_m: f64 = 18.0
+}
+
+/// The reference height policy (`heightOf` constants from osm.ts).
+pub fn HeightPolicy.default() -> HeightPolicy {
+    HeightPolicy {
+        floor_m: 3.2,
+        levels_bonus_m: 1.5,
+        default_height_m: 9.0,
+        low_type_m: 3.5,
+        roof_type_m: 3.0,
+        tall_type_m: 18.0
+    }
+}
+
+/// Injected carriageway widths per highway class, mirroring osm.ts
+/// `ROAD_WIDTH`; unknown classes use `fallback_m` (reference 4).
+pub struct RoadPolicy {
+    pub motorway_m: f64 = 14.0
+    pub trunk_m: f64 = 12.0
+    pub primary_m: f64 = 11.0
+    pub secondary_m: f64 = 9.0
+    pub tertiary_m: f64 = 8.0
+    pub residential_m: f64 = 6.0
+    pub unclassified_m: f64 = 6.0
+    pub living_street_m: f64 = 5.0
+    pub pedestrian_m: f64 = 4.0
+    pub footway_m: f64 = 2.5
+    pub path_m: f64 = 2.0
+    pub service_m: f64 = 4.0
+    pub cycleway_m: f64 = 2.5
+    pub fallback_m: f64 = 4.0
+}
+
+/// The reference road-width policy (`ROAD_WIDTH` from osm.ts).
+pub fn RoadPolicy.default() -> RoadPolicy {
+    RoadPolicy {
+        motorway_m: 14.0,
+        trunk_m: 12.0,
+        primary_m: 11.0,
+        secondary_m: 9.0,
+        tertiary_m: 8.0,
+        residential_m: 6.0,
+        unclassified_m: 6.0,
+        living_street_m: 5.0,
+        pedestrian_m: 4.0,
+        footway_m: 2.5,
+        path_m: 2.0,
+        service_m: 4.0,
+        cycleway_m: 2.5,
+        fallback_m: 4.0
+    }
+}
+
+/// Carriageway width in metres for a highway class (`ROAD_WIDTH[kind] ?? 4`).
+pub fn RoadPolicy.width_for(p: RoadPolicy, class: str) -> f64 {
+    if class == "motorway" { p.motorway_m }
+    else if class == "trunk" { p.trunk_m }
+    else if class == "primary" { p.primary_m }
+    else if class == "secondary" { p.secondary_m }
+    else if class == "tertiary" { p.tertiary_m }
+    else if class == "residential" { p.residential_m }
+    else if class == "unclassified" { p.unclassified_m }
+    else if class == "living_street" { p.living_street_m }
+    else if class == "pedestrian" { p.pedestrian_m }
+    else if class == "footway" { p.footway_m }
+    else if class == "path" { p.path_m }
+    else if class == "service" { p.service_m }
+    else if class == "cycleway" { p.cycleway_m }
+    else { p.fallback_m }
+}
+
+/// One parsed OSM building footprint: `rings[0]` is the outer ring (CCW) and
+/// any remaining rings are inner courtyard holes (CW). A single `out geom` way
+/// always produces one ring; extra rings are a hand-built extension.
+pub struct Building {
+    pub id: i64
+    pub rings: Vec<Ring>
+    pub height_m: f64
+    pub min_height_m: f64
+}
+
+/// One parsed OSM road centreline: `points` in local metres, `class` the
+/// `highway` tag value (widths come from `RoadPolicy`, not stored here).
+pub struct Road {
+    pub id: i64
+    pub class: str
+    pub points: Vec<Pt2>
+}
+
+/// Parsed Overpass payload in local metres around `origin`.
+pub struct Structures {
+    pub origin: geodesy.LatLon
+    pub buildings: Vec<Building>
+    pub roads: Vec<Road>
+}
+
+/// Typed parse failures; no panics on malformed input.
+@derive(Copy, Eq)
+pub enum Error {
+    /// The input text is not valid RFC 8259 JSON or has the wrong shape.
+    BadJson,
+    /// The top-level document has no `elements` array.
+    MissingElements,
+    /// A way uses node references (`out tags`) and one ref is absent.
+    MissingNode { way_id: i64, node_id: i64 }
+}
+
+/// Human-readable failure text.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.BadJson => "malformed Overpass JSON",
+        Error.MissingElements => "Overpass document has no elements array",
+        Error.MissingNode { way_id, node_id } => "way $way_id references missing node $node_id"
+    }
+}
+
+/// Which surface a triangle belongs to; a renderer adapter chooses material
+/// (walls use the building tint palette, roofs the same, roads pick road paint).
+@derive(Copy, Eq)
+pub enum Surface {
+    Wall,
+    Roof,
+    Road
+}
+
+/// One indexed triangle with palette tint and provenance.
+@derive(Copy)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    /// Index into the caller's wall-tint palette (0 for roads / raw prisms).
+    pub tint: u32
+    pub surface: Surface
+    /// OSM way id for building surfaces; 0 for roads and raw prisms.
+    pub building_id: i64
+}
+
+/// Neutral indexed mesh data: `verts` in world metres (`geom.Vec3` f64, x east,
+/// y up, z south) and `tris` referencing them. A renderer adapter (e.g. into
+/// micro3d) uploads this as-is; no renderer types leak into osmgeo.
+pub struct Geometry {
+    pub verts: Vec<geom.Vec3>
+    pub tris: Vec<Tri>
+}
+
+// ---------------------------------------------------------------- queries
+
+/// Overpass QL building query for a bounding box, mirroring the reference
+/// server query body with `way["building"]` and `out tags geom`.
+pub fn query_buildings(bbox: geodesy.BBox) -> str {
+    "[out:json][timeout:25];\nway[\"building\"](${bbox.min_lat},${bbox.min_lon},${bbox.max_lat},${bbox.max_lon});\nout tags geom;"
+}
+
+/// Overpass QL road query for a bounding box, keeping the reference highway
+/// regex verbatim and using the bbox as `(south,west,north,east)`.
+pub fn query_roads(bbox: geodesy.BBox) -> str {
+    "[out:json][timeout:25];\nway[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street|pedestrian|service)$\"](${bbox.min_lat},${bbox.min_lon},${bbox.max_lat},${bbox.max_lon});\nout tags geom;"
+}
+
+// ---------------------------------------------------------------- heights
+
+/// Parses the leading decimal number of a tag value the way JavaScript
+/// `parseFloat` does for decimal forms: optional leading ASCII whitespace and
+/// sign, integer/fraction digits, optional exponent; trailing text is ignored
+/// ("12 m" -> 12). Returns `.None` when no finite number starts the text.
+priv fn parse_leading_f64(s: str) -> Option<f64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_space_byte(s.byte(i)) { i += 1 }
+    let neg = false
+    if i < n {
+        let c = s.byte(i)
+        if c == '-' {
+            neg = true
+            i += 1
+        } else if c == '+' {
+            i += 1
+        }
+    }
+    let int_start = i
+    while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+    let int_end = i
+    let frac_start = i
+    let frac_end = i
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        frac_start = i
+        while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+        frac_end = i
+    }
+    if int_end == int_start && frac_end == frac_start { return .None }
+    let exp_part: str = ""
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let e0 = i
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let d0 = i
+        while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+        if i > d0 {
+            let exp_view: view str = s[e0..i]
+            exp_part = exp_view.to_owned()
+        } else {
+            i = e0
+        }
+    }
+    let int_slice: view str = s[int_start..int_end]
+    let frac_slice: view str = s[frac_start..frac_end]
+    let int_owned: str = if int_end > int_start { int_slice.to_owned() } else { "0" }
+    let frac_owned: str = frac_slice.to_owned()
+    let num: str = if frac_end > frac_start {
+        "$int_owned.$frac_owned$exp_part"
+    } else {
+        "$int_owned$exp_part"
+    }
+    let signed: str = if neg { "-$num" } else { num }
+    let parsed = try std.num.parse_f64(signed)
+    if parsed is .Ok(v) {
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// JS-truthy tag lookup helper: returns the owned value for `key`.
+pub fn tag_value(tags: [Tag], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < tags.len() {
+        let t = tags[i]
+        if t.k == key { return .Some(t.v.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Ports `heightOf(tags)` from osm.ts: explicit `height`, else
+/// `building:levels * floor_m + levels_bonus_m`, else building-type defaults
+/// (low/roof/tall), else `default_height_m`. Values must parse finite and > 0
+/// to win (matching `isFinite(h) && h > 0`); the policy supplies every constant.
+pub fn height_of(tags: [Tag], policy: HeightPolicy) -> f64 {
+    let h_opt = tag_value(tags, "height")
+    if h_opt is .Some(raw) {
+        let p = parse_leading_f64(raw)
+        if p is .Some(h) {
+            if h > 0.0 { return h }
+        }
+    }
+    let lv_opt = tag_value(tags, "building:levels")
+    if lv_opt is .Some(raw) {
+        let p = parse_leading_f64(raw)
+        if p is .Some(lv) {
+            if lv > 0.0 { return lv * policy.floor_m + policy.levels_bonus_m }
+        }
+    }
+    let b_opt = tag_value(tags, "building")
+    if b_opt is .Some(kind) {
+        if kind == "garage" || kind == "garages" || kind == "shed" || kind == "hut" {
+            return policy.low_type_m
+        }
+        if kind == "roof" || kind == "carport" { return policy.roof_type_m }
+        if kind == "church" || kind == "cathedral" { return policy.tall_type_m }
+    }
+    policy.default_height_m
+}
+
+/// Minimum extrusion base height: explicit `min_height`, else
+/// `building:min_level * floor_m`, else 0. This is an osmgeo extension — the
+/// reference `heightOf` ignores min_height and always extrudes from ground.
+pub fn min_height_of(tags: [Tag], policy: HeightPolicy) -> f64 {
+    let m_opt = tag_value(tags, "min_height")
+    if m_opt is .Some(raw) {
+        let p = parse_leading_f64(raw)
+        if p is .Some(h) {
+            if h > 0.0 { return h }
+        }
+    }
+    let lv_opt = tag_value(tags, "building:min_level")
+    if lv_opt is .Some(raw) {
+        let p = parse_leading_f64(raw)
+        if p is .Some(lv) {
+            if lv > 0.0 { return lv * policy.floor_m }
+        }
+    }
+    0.0
+}
+
+priv fn is_digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+// ---------------------------------------------------------------- hashing
+
+/// Ports osm.ts `hash32`: deterministic 32-bit mix used for wall tints (the
+/// reference also uses its low bytes as window-grid phase, which this library
+/// does not carry). Uses the low 32 bits of `id` and wrapping 32-bit multiplies.
+pub fn hash32(id: i64) -> u32 {
+    let n: u32 = id.to_u32()
+    let x0 = std.u32.wrapping_mul(n ^ 0x9e3779b9, 0x85ebca6b)
+    let x1 = x0 ^ (x0 >> 13)
+    let x2 = std.u32.wrapping_mul(x1, 0xc2b2ae35)
+    x2 ^ (x2 >> 16)
+}
+
+/// Palette index for a building id: `(hash32(id) >>> 16) % palette_len`,
+/// matching `TINTS[(h >>> 16) % TINTS.length]`. Zero palette length yields 0.
+pub fn tint_index(id: i64, palette_len: u64) -> u64 {
+    if palette_len == 0 { return 0 }
+    let h = hash32(id)
+    let hi = (h >> 16).to_u64()
+    hi % palette_len
+}
+
+// ---------------------------------------------------------------- projection
+
+/// Projects a geographic point into local tangent-plane metres around
+/// `origin`: `x = (lon - lon0) * metres_per_deg_lon(lat0)`,
+/// `y = (lat - lat0) * metres_per_deg_lat(lat0)`. Mirrors osm.ts `local()`;
+/// geodesy floors cos(lat) at 0.15 near the poles where the reference uses raw
+/// cos(lat), which agrees everywhere real OSM data lives.
+pub fn project(origin: geodesy.LatLon, lat_deg: f64, lon_deg: f64) -> Pt2 {
+    let kx = geodesy.metres_per_deg_lon(origin.lat_deg)
+    let ky = geodesy.metres_per_deg_lat(origin.lat_deg)
+    Pt2.new(
+        (lon_deg - origin.lon_deg) * kx,
+        (lat_deg - origin.lat_deg) * ky
+    )
+}
+
+// ---------------------------------------------------------------- rings
+
+/// Signed shoelace area of a ring ([Pt2] in east/north metres): positive for
+/// counter-clockwise, negative for clockwise, 0 for fewer than three points.
+pub fn ring_signed_area(ring: [Pt2]) -> f64 {
+    let n = ring.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        let a = ring[i]
+        let b = ring[j]
+        sum += a.x * b.y - b.x * a.y
+        i += 1
+    }
+    sum / 2.0
+}
+
+/// Unsigned polygon area in square metres.
+pub fn ring_area(ring: [Pt2]) -> f64 { std.f64.abs(ring_signed_area(ring)) }
+
+/// Total footprint area of a ring set: outer area minus hole areas, clamped at 0.
+pub fn polygon_area(rings: [Ring]) -> f64 {
+    if rings.len() == 0 { return 0.0 }
+    let a = ring_area(rings[0].points)
+    let i: u64 = 1
+    while i < rings.len() {
+        a -= ring_area(rings[i].points)
+        i += 1
+    }
+    if a < 0.0 { 0.0 } else { a }
+}
+
+/// Exact point equality (closure/duplicate detection, like osm.ts `a === b`).
+priv fn same_point(a: Pt2, b: Pt2) -> bool { a.x == b.x && a.y == b.y }
+
+/// Counter-clockwise turn value `(b - a) x (c - a)` in the east/north plane.
+priv fn cross(a: Pt2, b: Pt2, c: Pt2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn reverse_points(points: [Pt2]) -> Vec<Pt2> {
+    let out: Vec<Pt2> = []
+    let i = points.len()
+    while i > 0 {
+        i -= 1
+        out.push(points[i])
+    }
+    out
+}
+
+/// Normalises a ring: drops consecutive duplicate points, drops a repeated
+/// closing point, orients counter-clockwise when `ccw` is true (clockwise
+/// otherwise), and returns the result as a `Ring`. Degenerate input (fewer
+/// than three distinct points) returns a short ring without failing.
+pub fn normalize_ring(points: [Pt2], ccw: bool) -> Ring {
+    let pts: Vec<Pt2> = []
+    let i: u64 = 0
+    while i < points.len() {
+        let p = points[i]
+        if pts.is_empty() {
+            pts.push(p)
+        } else {
+            let last = pts[pts.len() - 1]
+            if !same_point(last, p) { pts.push(p) }
+        }
+        i += 1
+    }
+    if pts.len() >= 2 && same_point(pts[0], pts[pts.len() - 1]) {
+        let trimmed: Vec<Pt2> = []
+        let j: u64 = 0
+        while j + 1 < pts.len() {
+            trimmed.push(pts[j])
+            j += 1
+        }
+        pts = trimmed
+    }
+    let area = ring_signed_area(pts)
+    let flip = if ccw { area < 0.0 } else { area > 0.0 }
+    if flip { pts = reverse_points(pts) }
+    Ring { points: pts }
+}
+
+// ---------------------------------------------------------------- triangulation
+
+/// A triangle by canonical vertex indices (outer ring first, then each hole in
+/// order); output of `triangulate`.
+@derive(Copy)
+pub struct Tri2 {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Private triangulation node carrying its canonical vertex index.
+@derive(Copy)
+priv struct TNode {
+    p: Pt2
+    idx: u32
+}
+
+/// Inclusive point-in-CCW-triangle test used by ear clipping.
+priv fn point_in_triangle(a: Pt2, b: Pt2, c: Pt2, p: Pt2) -> bool {
+    let d1 = cross(a, b, p)
+    let d2 = cross(b, c, p)
+    let d3 = cross(c, a, p)
+    d1 >= -GEOM_EPS && d2 >= -GEOM_EPS && d3 >= -GEOM_EPS
+}
+
+/// True when `p` lies inside or on triangle `(a, b, c)` and is not one of its
+/// corners (bridge duplicates sit on the corners and must not block ears).
+priv fn blocks_ear(a: Pt2, b: Pt2, c: Pt2, p: Pt2) -> bool {
+    if same_point(p, a) || same_point(p, b) || same_point(p, c) { return false }
+    point_in_triangle(a, b, c, p)
+}
+
+priv fn is_ear(ring: [TNode], ia: u64, ib: u64, ic: u64) -> bool {
+    let a = ring[ia].p
+    let b = ring[ib].p
+    let c = ring[ic].p
+    let k: u64 = 0
+    while k < ring.len() {
+        if k != ia && k != ib && k != ic {
+            if blocks_ear(a, b, c, ring[k].p) { return false }
+        }
+        k += 1
+    }
+    true
+}
+
+/// Ear clipping over a CCW ring of indexed nodes (O(n^2) per pass, linear
+/// rebuild per ear; footprint rings are small). Duplicate bridge nodes are
+/// tolerated: corners that repeat a triangle vertex do not block an ear.
+priv fn ear_clip_nodes(move nodes: Vec<TNode>) -> Vec<Tri2> {
+    let ring = nodes
+    let tris: Vec<Tri2> = []
+    if ring.len() < 3 { return tris }
+    let guard: u64 = 0
+    let max_guard = ring.len() * ring.len() + 16
+    while ring.len() > 3 && guard < max_guard {
+        guard += 1
+        let n = ring.len()
+        let clipped = false
+        let i: u64 = 0
+        while i < n && !clipped {
+            let ia = if i == 0 { n - 1 } else { i - 1 }
+            let ic = if i + 1 == n { 0 } else { i + 1 }
+            let a = ring[ia]
+            let b = ring[i]
+            let c = ring[ic]
+            let turn = cross(a.p, b.p, c.p)
+            if turn > GEOM_EPS && a.idx != b.idx && b.idx != c.idx && a.idx != c.idx {
+                if is_ear(ring, ia, i, ic) {
+                    tris.push(Tri2 { a: a.idx, b: b.idx, c: c.idx })
+                    let next: Vec<TNode> = []
+                    next.reserve(n - 1)
+                    let j: u64 = 0
+                    while j < n {
+                        if j != i { next.push(ring[j]) }
+                        j += 1
+                    }
+                    ring = next
+                    clipped = true
+                }
+            }
+            if !clipped { i += 1 }
+        }
+        if !clipped { break }
+    }
+    if ring.len() == 3 {
+        let a = ring[0]
+        let b = ring[1]
+        let c = ring[2]
+        if cross(a.p, b.p, c.p) > GEOM_EPS && a.idx != b.idx && b.idx != c.idx && a.idx != c.idx {
+            tris.push(Tri2 { a: a.idx, b: b.idx, c: c.idx })
+        }
+    }
+    tris
+}
+
+priv fn on_segment(a: Pt2, b: Pt2, p: Pt2) -> bool {
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x - GEOM_EPS && p.x <= max_x + GEOM_EPS && p.y >= min_y - GEOM_EPS && p.y <= max_y + GEOM_EPS
+}
+
+/// Closed segment intersection (proper crossing, touching, or collinear overlap).
+priv fn segments_intersect(a: Pt2, b: Pt2, c: Pt2, d: Pt2) -> bool {
+    let o1 = cross(a, b, c)
+    let o2 = cross(a, b, d)
+    let o3 = cross(c, d, a)
+    let o4 = cross(c, d, b)
+    if ((o1 > GEOM_EPS && o2 < -GEOM_EPS) || (o1 < -GEOM_EPS && o2 > GEOM_EPS)) &&
+       ((o3 > GEOM_EPS && o4 < -GEOM_EPS) || (o3 < -GEOM_EPS && o4 > GEOM_EPS)) {
+        return true
+    }
+    if std.f64.abs(o1) <= GEOM_EPS && on_segment(a, b, c) { return true }
+    if std.f64.abs(o2) <= GEOM_EPS && on_segment(a, b, d) { return true }
+    if std.f64.abs(o3) <= GEOM_EPS && on_segment(c, d, a) { return true }
+    if std.f64.abs(o4) <= GEOM_EPS && on_segment(c, d, b) { return true }
+    false
+}
+
+/// Visibility of the bridge `m -> v`: clear of poly edges (except those
+/// touching `m` or `v`) and clear of every hole edge from `from_hole` onward
+/// except edges incident to `m` (the current hole's own boundary).
+priv fn bridge_clear(
+    m: Pt2, v: Pt2, poly: [TNode], holes: [Ring], from_hole: u64
+) -> bool {
+    let n = poly.len()
+    let k: u64 = 0
+    while k < n {
+        let e0 = poly[k].p
+        let e1 = poly[(if k + 1 == n { 0 } else { k + 1 })].p
+        if !same_point(e0, v) && !same_point(e1, v) && !same_point(e0, m) && !same_point(e1, m) {
+            if segments_intersect(m, v, e0, e1) { return false }
+        }
+        k += 1
+    }
+    let hi = from_hole
+    while hi < holes.len() {
+        let hp = holes[hi].points
+        let hn = hp.len()
+        let j: u64 = 0
+        while j < hn {
+            let a = hp[j]
+            let b = hp[(if j + 1 == hn { 0 } else { j + 1 })]
+            if !same_point(a, m) && !same_point(b, m) && !same_point(a, v) && !same_point(b, v) {
+                if segments_intersect(m, v, a, b) { return false }
+            }
+            j += 1
+        }
+        hi += 1
+    }
+    true
+}
+
+/// Triangulates a simple outer ring with optional hole rings by ear clipping
+/// (holes bridged into the outer ring through the nearest visible vertex).
+/// Indices in the returned triangles address the normalised concatenation:
+/// outer ring points first, then each hole ring's points in argument order.
+/// Rings are normalised internally (outer CCW, holes CW, duplicates removed);
+/// degenerate input returns an empty list instead of failing. Ear clipping is
+/// O(n^2) with a linear rebuild per ear, intended for building footprints.
+pub fn triangulate(outer: [Pt2], holes: [Ring]) -> Vec<Tri2> {
+    let tris: Vec<Tri2> = []
+    let outer_ring = normalize_ring(outer, true)
+    let on = outer_ring.points.len()
+    if on < 3 || ring_area(outer_ring.points) <= GEOM_EPS { return tris }
+    let poly: Vec<TNode> = Vec.with_capacity(on)
+    let i: u64 = 0
+    while i < on {
+        poly.push(TNode { p: outer_ring.points[i], idx: i.to_u32() })
+        i += 1
+    }
+    let valid_holes: Vec<Ring> = []
+    let bases: Vec<u32> = []
+    let base: u64 = on
+    let h: u64 = 0
+    while h < holes.len() {
+        let hr = normalize_ring(holes[h].points, false)
+        if hr.points.len() >= 3 && ring_area(hr.points) > GEOM_EPS {
+            let hlen = hr.points.len()
+            valid_holes.push(move hr)
+            bases.push(base.to_u32())
+            base += hlen
+        }
+        h += 1
+    }
+    // bridge each hole into the current combined ring
+    let hi: u64 = 0
+    while hi < valid_holes.len() {
+        let hp = valid_holes[hi].points
+        let hn = hp.len()
+        // rightmost hole vertex (max x, tie max y)
+        let mi: u64 = 0
+        let j: u64 = 1
+        while j < hn {
+            let p = hp[j]
+            let q = hp[mi]
+            if p.x > q.x || (p.x == q.x && p.y > q.y) { mi = j }
+            j += 1
+        }
+        let m = hp[mi]
+        // nearest clear poly vertex
+        let chosen: i64 = -1
+        let best: f64 = 0.0
+        let cj: u64 = 0
+        while cj < poly.len() {
+            let v = poly[cj].p
+            if !same_point(v, m) {
+                let d = m.distance(v)
+                if d > 0.0 && (chosen < 0 || d < best) {
+                    if bridge_clear(m, v, poly, valid_holes, hi) {
+                        chosen = cj.to_i64()
+                        best = d
+                    }
+                }
+            }
+            cj += 1
+        }
+        if chosen < 0 { hi += 1; continue }
+        let cj = chosen.to_u64()
+        let hbase = bases[hi]
+        let next: Vec<TNode> = Vec.with_capacity(poly.len() + hn + 2)
+        let k: u64 = 0
+        while k <= cj { next.push(poly[k]); k += 1 }
+        // hole loop starting at mi, walking forward and closing at mi
+        let t: u64 = 0
+        while t <= hn {
+            let idx = if mi + t < hn { mi + t } else { mi + t - hn }
+            next.push(TNode { p: hp[idx], idx: hbase + idx.to_u32() })
+            t += 1
+        }
+        let s: u64 = cj
+        while s < poly.len() { next.push(poly[s]); s += 1 }
+        poly = move next
+        hi += 1
+    }
+    ear_clip_nodes(move poly)
+}
+
+// ---------------------------------------------------------------- extrusion
+
+/// Appends the walls of one ring (outer CCW or hole CW; both wind outward
+/// from the solid when triangulated with the same index order). Two vertices
+/// per ring point (base, top) and two triangles per ring edge.
+priv fn append_walls(mut g: Geometry, ring: [Pt2], base_y: f64, top_y: f64) {
+    let n = ring.len()
+    if n < 3 { return }
+    let base: u64 = g.verts.len()
+    let i: u64 = 0
+    while i < n {
+        let p = ring[i]
+        g.verts.push(geom.Vec3.new(p.x, base_y, -p.y))
+        g.verts.push(geom.Vec3.new(p.x, top_y, -p.y))
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        let bi = base + i * 2
+        let ti = bi + 1
+        let bj = base + j * 2
+        let tj = bj + 1
+        g.tris.push(Tri {
+            a: bi.to_u32(), b: bj.to_u32(), c: tj.to_u32(),
+            tint: 0, surface: Surface.Wall, building_id: 0
+        })
+        g.tris.push(Tri {
+            a: bi.to_u32(), b: tj.to_u32(), c: ti.to_u32(),
+            tint: 0, surface: Surface.Wall, building_id: 0
+        })
+        i += 1
+    }
+}
+
+/// Extrudes a footprint ring set into walls plus a triangulated roof cap.
+/// `rings[0]` is the outer ring (normalised CCW), remaining rings are holes
+/// (normalised CW). Walls span `ground_y + min_height_m` to
+/// `ground_y + height_m` with two triangles per edge; the roof is the ear-clipped
+/// cap at `ground_y + height_m`. No bottom cap is emitted (the reference
+/// three.js ExtrudeGeometry also emits a ground-facing cap, which is discarded
+/// or coplanar with the ground). Non-positive/non-finite height returns an empty
+/// Geometry; `min_height_m` clamps into `[0, height_m)`. Every triangle starts
+/// with tint 0 and building_id 0; `build_geometry` stamps them per building.
+pub fn extrude_footprint(rings: [Ring], height_m: f64, min_height_m: f64, ground_y: f64) -> Geometry {
+    let out = Geometry { verts: [], tris: [] }
+    if rings.len() == 0 { return out }
+    if !std.f64.is_finite(height_m) || !std.f64.is_finite(ground_y) || height_m <= 0.0 { return out }
+    let min_h = if std.f64.is_finite(min_height_m) && min_height_m > 0.0 && min_height_m < height_m {
+        min_height_m
+    } else {
+        0.0
+    }
+    let base_y = ground_y + min_h
+    let top_y = ground_y + height_m
+    let outer = normalize_ring(rings[0].points, true)
+    if outer.points.len() < 3 || ring_area(outer.points) <= GEOM_EPS { return out }
+    let holes: Vec<Ring> = []
+    let hi: u64 = 1
+    while hi < rings.len() {
+        let hr = normalize_ring(rings[hi].points, false)
+        if hr.points.len() >= 3 && ring_area(hr.points) > GEOM_EPS {
+            holes.push(move hr)
+        }
+        hi += 1
+    }
+    append_walls(mut out, outer.points, base_y, top_y)
+    let h: u64 = 0
+    while h < holes.len() {
+        append_walls(mut out, holes[h].points, base_y, top_y)
+        h += 1
+    }
+    // roof cap: canonical vertices = normalised outer then holes in order
+    let roof_base = out.verts.len()
+    let k: u64 = 0
+    while k < outer.points.len() {
+        let p = outer.points[k]
+        out.verts.push(geom.Vec3.new(p.x, top_y, -p.y))
+        k += 1
+    }
+    h = 0
+    while h < holes.len() {
+        let hp = holes[h].points
+        let j: u64 = 0
+        while j < hp.len() {
+            let p = hp[j]
+            out.verts.push(geom.Vec3.new(p.x, top_y, -p.y))
+            j += 1
+        }
+        h += 1
+    }
+    let cap = triangulate(outer.points, holes)
+    let t: u64 = 0
+    while t < cap.len() {
+        let tri = cap[t]
+        out.tris.push(Tri {
+            a: (roof_base + tri.a.to_u64()).to_u32(),
+            b: (roof_base + tri.b.to_u64()).to_u32(),
+            c: (roof_base + tri.c.to_u64()).to_u32(),
+            tint: 0, surface: Surface.Roof, building_id: 0
+        })
+        t += 1
+    }
+    out
+}
+
+/// Convenience wrapper: extrudes a single outer ring (no holes) into a prism
+/// with walls (2 triangles per edge) and a triangulated roof cap.
+pub fn extrude_prism(ring: [Pt2], height_m: f64, min_height_m: f64, ground_y: f64) -> Geometry {
+    let r = normalize_ring(ring, true)
+    let rings: Vec<Ring> = [r]
+    extrude_footprint(rings, height_m, min_height_m, ground_y)
+}
+
+// ---------------------------------------------------------------- roads
+
+/// Builds a carriageway ribbon from a centreline: each consecutive segment
+/// with length >= 0.05 m emits a flat quad (4 shared vertices, 2 triangles)
+/// at `y = lift_m` with half-width `max(1, width_m) / 2` using the segment
+/// normal (no miter joins), mirroring buildOsmGeometry's road loop. Points are
+/// local east/north metres mapped to world `x = east`, `z = -north`.
+pub fn road_ribbon(points: [Pt2], width_m: f64, lift_m: f64) -> Geometry {
+    let out = Geometry { verts: [], tris: [] }
+    if points.len() < 2 || !std.f64.is_finite(width_m) || !std.f64.is_finite(lift_m) { return out }
+    let half = std.f64.max(1.0, width_m) / 2.0
+    let i: u64 = 0
+    while i + 1 < points.len() {
+        let p0 = points[i]
+        let p1 = points[i + 1]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let len = std.f64.hypot(dx, dy)
+        if len >= 0.05 {
+            let z0 = -p0.y
+            let z1 = -p1.y
+            let dz = z1 - z0
+            let nx = (-dz / len) * half
+            let nz = (dx / len) * half
+            let base = out.verts.len().to_u32()
+            out.verts.push(geom.Vec3.new(p0.x - nx, lift_m, z0 - nz))
+            out.verts.push(geom.Vec3.new(p0.x + nx, lift_m, z0 + nz))
+            out.verts.push(geom.Vec3.new(p1.x + nx, lift_m, z1 + nz))
+            out.verts.push(geom.Vec3.new(p1.x - nx, lift_m, z1 - nz))
+            out.tris.push(Tri {
+                a: base, b: base + 1, c: base + 2,
+                tint: 0, surface: Surface.Road, building_id: 0
+            })
+            out.tris.push(Tri {
+                a: base, b: base + 2, c: base + 3,
+                tint: 0, surface: Surface.Road, building_id: 0
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- assembly
+
+/// Appends `src` geometry into `out`, offsetting indices and stamping `tint`
+/// and `building_id` on every triangle.
+priv fn append_geometry(mut out: Geometry, src: Geometry, tint: u32, building_id: i64) {
+    let base = out.verts.len().to_u32()
+    let i: u64 = 0
+    while i < src.verts.len() {
+        out.verts.push(src.verts[i])
+        i += 1
+    }
+    let t: u64 = 0
+    while t < src.tris.len() {
+        let tri = src.tris[t]
+        out.tris.push(Tri {
+            a: base + tri.a,
+            b: base + tri.b,
+            c: base + tri.c,
+            tint: tint,
+            surface: tri.surface,
+            building_id: building_id
+        })
+        t += 1
+    }
+}
+
+/// Builds the neutral mesh for all parsed structures: extrudes each building
+/// (skipping footprints whose local bounding box is smaller than 1.5 m or
+/// larger than 250 m on either axis — the same rejection as buildOsmGeometry),
+/// stamps its `tint_index(id, TINT_COUNT)` and id, then adds one road ribbon
+/// per road using `road_policy.width_for(class)` at `ROAD_LIFT_M`.
+pub fn build_geometry(structures: Structures, road_policy: RoadPolicy) -> Geometry {
+    let out = Geometry { verts: [], tris: [] }
+    for b in structures.buildings {
+        if b.rings.len() == 0 { continue }
+        let outer = b.rings[0].points
+        if outer.len() == 0 { continue }
+        let min_x = outer[0].x
+        let max_x = outer[0].x
+        let min_y = outer[0].y
+        let max_y = outer[0].y
+        let ok = true
+        let i: u64 = 0
+        while i < outer.len() {
+            let p = outer[i]
+            if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+                ok = false
+            } else {
+                if p.x < min_x { min_x = p.x }
+                if p.x > max_x { max_x = p.x }
+                if p.y < min_y { min_y = p.y }
+                if p.y > max_y { max_y = p.y }
+            }
+            i += 1
+        }
+        if !ok { continue }
+        let span_x = max_x - min_x
+        let span_y = max_y - min_y
+        if span_x < 1.5 || span_y < 1.5 { continue }
+        if span_x > 250.0 || span_y > 250.0 { continue }
+        let g = extrude_footprint(b.rings, b.height_m, b.min_height_m, 0.0)
+        let tint = tint_index(b.id, TINT_COUNT).to_u32()
+        append_geometry(mut out, g, tint, b.id)
+    }
+    for r in structures.roads {
+        let width = road_policy.width_for(r.class)
+        let g = road_ribbon(r.points, width, ROAD_LIFT_M)
+        append_geometry(mut out, g, 0, 0)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- parsing
+
+/// Reads a JSON object of string tag values into owned `Tag` records.
+priv fn read_tags(el: std.json.Cursor) -> Vec<Tag> fails { std.json.Bad } {
+    let out: Vec<Tag> = []
+    let opt = el.opt_field("tags")?
+    let .Some(cur) = opt else { return out }
+    let more = true
+    while more {
+        let nxt = cur.next_field()?
+        if nxt is .Some(f) {
+            let k = f.key_str()?
+            let v = f.value.as_str()?
+            out.push(Tag { k: k, v: v })
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+/// Reads a way's Out-Geom `geometry` array of `{lat, lon}` objects.
+priv fn read_geometry_array(gc: std.json.Cursor) -> Option<Vec<geodesy.LatLon>> fails { std.json.Bad } {
+    let pts: Vec<geodesy.LatLon> = []
+    let cur = gc
+    let more = true
+    while more {
+        let nxt = cur.next_elem()?
+        if nxt is .Some(pt) {
+            let lat = pt.opt_f64("lat")?
+            let lon = pt.opt_f64("lon")?
+            let .Some(la) = lat else { return .None }
+            let .Some(lo) = lon else { return .None }
+            pts.push(geodesy.LatLon.new(la, lo))
+        } else {
+            more = false
+        }
+    }
+    .Some(pts)
+}
+
+/// Reads a way's `nodes` array of node-id refs.
+priv fn read_node_refs(el: std.json.Cursor) -> Option<Vec<i64>> fails { std.json.Bad } {
+    let opt = el.opt_field("nodes")?
+    let .Some(nc) = opt else { return .None }
+    let ids: Vec<i64> = []
+    let cur = nc
+    let more = true
+    while more {
+        let nxt = cur.next_elem()?
+        if nxt is .Some(idc) {
+            ids.push(idc.as_i64()?)
+        } else {
+            more = false
+        }
+    }
+    .Some(ids)
+}
+
+/// Parses the Overpass document body. Cursors borrow `bytes` locally and never
+/// escape; all returned records own their text. Supported shapes: `node`
+/// (lat/lon table) and `way` with either an Out-Geom `geometry` array or
+/// `nodes` refs resolved through the node table. Relation multipolygons and
+/// tagged nodes are ignored (documented non-goal; inner courtyard rings can be
+/// attached to a Building by hand and are supported by the triangulator).
+priv fn parse_document(
+    bytes: [u8], origin: geodesy.LatLon, policy: HeightPolicy
+) -> Structures fails { std.json.Bad, Error } {
+    let root = std.json.Cursor.new(bytes)
+    let nodes: Map<i64, geodesy.LatLon> = Map.new<i64, geodesy.LatLon>()
+    // pass 1: node table
+    let el1_opt = root.get_field("elements")?
+    let .Some(el1_root) = el1_opt else { fail .MissingElements }
+    let el1 = el1_root
+    let more = true
+    while more {
+        let nxt = el1.next_elem()?
+        if nxt is .Some(el) {
+            let kind = el.opt_str("type")?
+            if kind is .Some(t) {
+                if t == "node" {
+                    let id_opt = el.opt_i64("id")?
+                    let lat_opt = el.opt_f64("lat")?
+                    let lon_opt = el.opt_f64("lon")?
+                    if id_opt is .Some(id) && lat_opt is .Some(la) && lon_opt is .Some(lo) {
+                        nodes.insert(id, geodesy.LatLon.new(la, lo))
+                    }
+                }
+            }
+        } else {
+            more = false
+        }
+    }
+    // pass 2: ways
+    let buildings: Vec<Building> = []
+    let roads: Vec<Road> = []
+    let el2_opt = root.get_field("elements")?
+    let .Some(el2_root) = el2_opt else { fail .MissingElements }
+    let el2 = el2_root
+    more = true
+    while more {
+        let nxt = el2.next_elem()?
+        if nxt is .Some(el) {
+            let kind = el.opt_str("type")?
+            let is_way = false
+            if kind is .Some(t) {
+                if t == "way" { is_way = true }
+            }
+            if !is_way { continue }
+            let id_opt = el.opt_i64("id")?
+            let .Some(way_id) = id_opt else { continue }
+            let tags = read_tags(el)?
+            // raw geographic points: Out-Geom geometry preferred, else node refs
+            let geom_opt = el.opt_field("geometry")?
+            let raw: Vec<geodesy.LatLon> = []
+            let have_points = false
+            if geom_opt is .Some(gc) {
+                have_points = true
+                let read_opt = read_geometry_array(gc)?
+                if read_opt is .Some(pts) { raw = pts }
+            }
+            if !have_points {
+                let refs_opt = read_node_refs(el)?
+                if refs_opt is .Some(ids) {
+                    have_points = true
+                    for nid in ids {
+                        let ll_opt = nodes.lookup(nid)
+                        if ll_opt is .Some(ll) {
+                            raw.push(ll)
+                        } else {
+                            fail .MissingNode { way_id: way_id, node_id: nid }
+                        }
+                    }
+                }
+            }
+            if !have_points || raw.len() < 2 { continue }
+            // classify: building wins over highway, matching parseStructures
+            let building_kind = false
+            let road_class: str = ""
+            let b_opt = tag_value(tags, "building")
+            if b_opt is .Some(b) {
+                if b.len() > 0 { building_kind = true }
+            }
+            if !building_kind {
+                let h_opt = tag_value(tags, "highway")
+                if h_opt is .Some(h) {
+                    if h.len() > 0 { road_class = h.clone() }
+                }
+            }
+            if building_kind {
+                if raw.len() < 4 { continue }
+                // reference removes a repeated closing point, then needs >= 3
+                let npts = raw.len()
+                let first = raw[0]
+                let last = raw[npts - 1]
+                if first.lat_deg == last.lat_deg && first.lon_deg == last.lon_deg { npts -= 1 }
+                if npts < 3 { continue }
+                let local_pts: Vec<Pt2> = []
+                let ok = true
+                let i: u64 = 0
+                while i < npts {
+                    let ll = raw[i]
+                    let p = project(origin, ll.lat_deg, ll.lon_deg)
+                    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { ok = false }
+                    local_pts.push(p)
+                    i += 1
+                }
+                if !ok { continue }
+                let ring = normalize_ring(local_pts, true)
+                if ring.points.len() < 3 { continue }
+                let rings: Vec<Ring> = []
+                rings.push(move ring)
+                buildings.push(Building {
+                    id: way_id,
+                    rings: rings,
+                    height_m: height_of(tags, policy),
+                    min_height_m: min_height_of(tags, policy)
+                })
+            } else if road_class.len() > 0 {
+                let local_pts: Vec<Pt2> = []
+                let ok = true
+                let i: u64 = 0
+                while i < raw.len() {
+                    let ll = raw[i]
+                    let p = project(origin, ll.lat_deg, ll.lon_deg)
+                    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { ok = false }
+                    local_pts.push(p)
+                    i += 1
+                }
+                if !ok || local_pts.len() < 2 { continue }
+                roads.push(Road { id: way_id, class: road_class, points: local_pts })
+            }
+        } else {
+            more = false
+        }
+    }
+    Structures {
+        origin: origin,
+        buildings: buildings,
+        roads: roads
+    }
+}
+
+/// Parses Overpass JSON text (`out tags geom` or `out tags` with node refs)
+/// into neutral local-metre `Structures` around `origin`, applying `policy`
+/// to each building's height and minimum height. Thin ways (< 2 points),
+/// buildings with < 4 points or < 3 distinct ring vertices, and non-finite
+/// coordinates are skipped (as in parseStructures); missing node refs fail
+/// `.MissingNode`, malformed JSON fails `.BadJson`, a document without an
+/// `elements` array fails `.MissingElements`. Relations are ignored.
+pub fn parse_overpass(
+    json_text: str, origin: geodesy.LatLon, policy: HeightPolicy
+) -> Structures fails { Error } {
+    let bytes = std.bytes.of_str(json_text)
+    try { parse_document(bytes, origin, policy)? } catch {
+        std.json.Bad { .. } => { fail .BadJson },
+        Error.BadJson => { fail .BadJson },
+        Error.MissingElements => { fail .MissingElements },
+        Error.MissingNode { way_id, node_id } => { fail .MissingNode { way_id: way_id, node_id: node_id } }
+    }
+}

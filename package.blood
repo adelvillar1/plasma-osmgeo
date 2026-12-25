@@ -1,0 +1,8 @@
+Package {
+    name: "osmgeo"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "geom", source: .Path { path: "../geom" } },
+        Dep { name: "geodesy", source: .Path { path: "../geodesy" } }
+    ]
+}
