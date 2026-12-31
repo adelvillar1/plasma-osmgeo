@@ -7,7 +7,7 @@ with courtyard holes, wall/roof prism extrusion, road ribbons, and
 deterministic hash32 palette tints — without a renderer, network call, file
 effect, or three.js dependency.
 
-Status: **v0.1.0** (Blood 0.0.19). Pure library (`namespace osmgeo`) on the
+Status: **v0.2.0 — building tag interpretation (`src/bldgtags.blood`): unit-aware `metres` (m / ft / ft+in), `levels_of`, `roof_shape_of` (16 canonical roof forms), `roof_direction_deg` (compass + degrees), `parse_colour` (hex + named), `material_colour` table, HSL `sanitise_colour`, `wall_colour_of`/`roof_colour_of` fallbacks, aggregate `bldg_tags` (heights, roof shape/direction, colours, material, part/hide flags). v0.1.0** (Blood 0.0.19). Pure library (`namespace osmgeo`) on the
 `geom` and `geodesy` packages; no `needs`, no IO, no network, no panics. Ports
 the pure parts of the reference `src/osm.ts` (Overpass query shape, `parseStructures`,
 `heightOf`, `hash32`/`TINTS`, `ROAD_WIDTH`, `local()` projection, prism/road

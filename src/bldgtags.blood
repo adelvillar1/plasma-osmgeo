@@ -1,0 +1,433 @@
+/// OSM building tag interpretation (Wave 17 P2): unit-aware height parsing,
+/// `building:levels`, canonical roof shapes from `roof:shape`, compass/degree
+/// `roof:direction`, building/roof material and colour tables, CSS colour
+/// parsing and an HSL sanitiser that pulls extreme/near-white/near-black
+/// colours into a usable band. Pure: tags in, owned values out; no services.
+namespace osmgeo
+
+/// Canonical roof form mapped from OSM `roof:shape` (OpenMapTiles/Simple 3D
+/// Buildings vocabulary). `Unknown` covers absent/unsupported values.
+@derive(Copy, Eq)
+pub enum RoofShape {
+    Flat
+    Gable
+    Hip
+    HalfHip
+    Pyramid
+    Skillion
+    Gambrel
+    Mansard
+    Round
+    Dome
+    Onion
+    Cone
+    Sawtooth
+    Saltbox
+    Butterfly
+    Unknown
+}
+
+/// 8-bit sRGB colour triple.
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Parsed building tags (see `bldg_tags`).
+pub struct BldgTags {
+    /// Explicit `height` in metres (unit-aware: m / ft / ft'in"), if valid.
+    pub height_m: Option<f64>
+    /// `building:levels` as a level count (>= 1), if valid.
+    pub levels: Option<u32>
+    /// Explicit `min_height` in metres, if valid; else `.None`.
+    pub min_height_m: Option<f64>
+    /// Roof form from `roof:shape`.
+    pub roof: RoofShape
+    /// `roof:direction` in degrees clockwise from north, if valid.
+    pub roof_dir_deg: Option<f64>
+    /// Wall colour from `building:colour` / `building:material`.
+    pub wall_colour: Option<Rgb>
+    /// Roof colour from `roof:colour` / `roof:material`.
+    pub roof_colour: Option<Rgb>
+    /// `building:material` value (lowercased), when present.
+    pub material: Option<str>
+    /// True when the feature is a `building:part`.
+    pub is_part: bool
+    /// True when `building` is `hidden`/`no`-like hide flags are set (`hide_3d`).
+    pub hide_3d: bool
+}
+
+// ---------------------------------------------------------------- numeric parsing
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Leading decimal number (optional sign, digits, dot); stops at the first
+/// other byte. Total; `.None` when no digits precede the stop or the value is
+/// non-finite.
+priv fn parse_leading(s: str) -> Option<f64> {
+    let out = "".clone()
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || b == '.' || (b == '-' && i == 0u64)
+        if ok {
+            out = "${out}${std.text.from_scalar(b.to_u32())}"
+            i += 1u64
+        } else {
+            i = n
+        }
+    }
+    if out.len() == 0u64 { return .None }
+    let v: Option<f64> = try { .Some(std.num.parse_f64(out)?) } catch { std.Malformed { .. } => .None }
+    if v is .Some(x) {
+        if std.f64.is_finite(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// Parse a length in metres from an OSM tag value. Accepts plain metres
+/// ("12", "12 m", "12.5m"), feet ("40'", "40 ft") and feet+inches
+/// ("40'6\"", "40' 6\""). Returns `.None` for empty, negative or unparsable
+/// values.
+pub fn metres(raw: str) -> Option<f64> {
+    let s = raw.trim().clone()
+    if s.len() == 0u64 { return .None }
+    let low = std.text.lower(s.clone())
+    let is_feet = low.contains("ft") || low.contains("feet") || s.contains("'")
+    let first = parse_leading(s.clone())
+    if first is .None { return .None }
+    let mut_val = match first { .Some(v) => v, .None => return .None }
+    if mut_val < 0.0 { return .None }
+    if is_feet {
+        let mut_inches = 0.0
+        if s.contains("'") {
+            let qpos_opt: Option<u64> = try { .Some(std.text.find(s.clone(), "'".clone())?) } catch { std.NotFound { .. } => .None }
+            if qpos_opt is .Some(qpos) {
+                if qpos + 1u64 < s.len() {
+                    if std.text.get_view(s.clone(), qpos + 1u64, s.len()) is .Some(view) {
+                        let rest = view.to_owned()
+                        let clean = std.text.replace(rest.clone(), "\"".clone(), "".clone())
+                        let clean = std.text.replace(clean, "in".clone(), "".clone())
+                        let clean = std.text.replace(clean, "inches".clone(), "".clone())
+                        if parse_leading(clean) is .Some(inc) {
+                            if inc >= 0.0 { mut_inches = inc }
+                        }
+                    }
+                }
+            }
+        }
+        let total = mut_val * 0.3048 + mut_inches * 0.0254
+        if !std.f64.is_finite(total) { return .None }
+        return .Some(total)
+    }
+    // Plain metres (strip an optional trailing "m", but not cm/mm).
+    if low.ends_with("m") && !low.ends_with("cm") && !low.ends_with("mm") {
+        if std.text.get_view(s.clone(), 0u64, s.len() - 1u64) is .Some(view) {
+            return parse_leading(view.to_owned())
+        }
+        return .None
+    }
+    .Some(mut_val)
+}
+
+/// Parse `building:levels` / `roof:levels`: rounds the leading number to the
+/// nearest whole level (0.5 up). `.None` when absent, non-positive or invalid.
+pub fn levels_of(raw: str) -> Option<u32> {
+    let s = raw.trim().clone()
+    if s.len() == 0u64 { return .None }
+    let v_opt = parse_leading(s)
+    if v_opt is .None { return .None }
+    let v = match v_opt { .Some(x) => x, .None => return .None }
+    if v <= 0.0 || !std.f64.is_finite(v) { return .None }
+    let rounded = std.f64.floor(v + 0.5)
+    if rounded < 1.0 || rounded > 1000.0 { return .None }
+    .Some(rounded.to_u32())
+}
+
+// ---------------------------------------------------------------- roof shape / direction
+
+/// Map an OSM `roof:shape` value to a canonical `RoofShape`. Lower-cases and
+/// treats `-` and space as `_`; recognises flat, gabled, hipped, half-hipped,
+/// pyramidal, skillion/lean_to/shed, gambrel, mansard, round, dome, onion,
+/// cone, sawtooth, saltbox, butterfly and cross-gabled (as Gable).
+pub fn roof_shape_of(raw: str) -> RoofShape {
+    let low = std.text.lower(raw.trim().clone())
+    let s = std.text.replace(low, "-".clone(), "_".clone())
+    let s = std.text.replace(s, " ".clone(), "_".clone())
+    if s == "flat" { return RoofShape.Flat }
+    if s == "gabled" || s == "gable" || s == "cross_gabled" || s == "crossgabled" { return RoofShape.Gable }
+    if s == "hipped" || s == "hip" { return RoofShape.Hip }
+    if s == "half_hipped" || s == "half_hip" { return RoofShape.HalfHip }
+    if s == "pyramidal" || s == "pyramid" { return RoofShape.Pyramid }
+    if s == "skillion" || s == "lean_to" || s == "shed" || s == "single_slope" { return RoofShape.Skillion }
+    if s == "gambrel" { return RoofShape.Gambrel }
+    if s == "mansard" { return RoofShape.Mansard }
+    if s == "round" { return RoofShape.Round }
+    if s == "dome" { return RoofShape.Dome }
+    if s == "onion" { return RoofShape.Onion }
+    if s == "cone" { return RoofShape.Cone }
+    if s == "sawtooth" { return RoofShape.Sawtooth }
+    if s == "saltbox" || s == "salt_box" { return RoofShape.Saltbox }
+    if s == "butterfly" { return RoofShape.Butterfly }
+    RoofShape.Unknown
+}
+
+/// `roof:direction` as degrees clockwise from north (0..360). Accepts compass
+/// points (`N`, `NE`, `NNE`, ...) and numeric degrees (`"135"`, `"135°"`).
+pub fn roof_direction_deg(raw: str) -> Option<f64> {
+    let low = std.text.lower(raw.trim().clone())
+    let s = std.text.replace(low, "°".clone(), "".clone())
+    let s = std.text.replace(s, " ".clone(), "".clone())
+    if s.len() == 0u64 { return .None }
+    // Compass points first.
+    if s == "n" { return .Some(0.0) }
+    if s == "nne" { return .Some(22.5) }
+    if s == "ne" { return .Some(45.0) }
+    if s == "ene" { return .Some(67.5) }
+    if s == "e" { return .Some(90.0) }
+    if s == "ese" { return .Some(112.5) }
+    if s == "se" { return .Some(135.0) }
+    if s == "sse" { return .Some(157.5) }
+    if s == "s" { return .Some(180.0) }
+    if s == "ssw" { return .Some(202.5) }
+    if s == "sw" { return .Some(225.0) }
+    if s == "wsw" { return .Some(247.5) }
+    if s == "w" { return .Some(270.0) }
+    if s == "wnw" { return .Some(292.5) }
+    if s == "nw" { return .Some(315.0) }
+    if s == "nnw" { return .Some(337.5) }
+    // Numeric degrees.
+    if parse_leading(s) is .Some(v) {
+        if !std.f64.is_finite(v) { return .None }
+        let mut_d = v
+        while mut_d < 0.0 { mut_d += 360.0 }
+        while mut_d >= 360.0 { mut_d -= 360.0 }
+        return .Some(mut_d)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- colour
+
+fn named_colour(name: str) -> Option<Rgb> {
+    if name == "white" { return .Some(Rgb { r: 236, g: 234, b: 228 }) }
+    if name == "black" { return .Some(Rgb { r: 42, g: 42, b: 44 }) }
+    if name == "grey" || name == "gray" { return .Some(Rgb { r: 128, g: 128, b: 126 }) }
+    if name == "lightgrey" || name == "lightgray" { return .Some(Rgb { r: 190, g: 190, b: 186 }) }
+    if name == "darkgrey" || name == "darkgray" { return .Some(Rgb { r: 84, g: 84, b: 86 }) }
+    if name == "red" { return .Some(Rgb { r: 168, g: 62, b: 54 }) }
+    if name == "darkred" { return .Some(Rgb { r: 112, g: 42, b: 38 }) }
+    if name == "brown" { return .Some(Rgb { r: 128, g: 88, b: 62 }) }
+    if name == "beige" || name == "tan" || name == "cream" { return .Some(Rgb { r: 214, g: 200, b: 172 }) }
+    if name == "yellow" { return .Some(Rgb { r: 214, g: 186, b: 92 }) }
+    if name == "orange" { return .Some(Rgb { r: 198, g: 118, b: 62 }) }
+    if name == "green" { return .Some(Rgb { r: 96, g: 124, b: 86 }) }
+    if name == "blue" { return .Some(Rgb { r: 92, g: 118, b: 150 }) }
+    if name == "lightblue" { return .Some(Rgb { r: 160, g: 182, b: 200 }) }
+    if name == "maroon" || name == "burgundy" { return .Some(Rgb { r: 118, g: 48, b: 52 }) }
+    if name == "pink" { return .Some(Rgb { r: 214, g: 168, b: 164 }) }
+    if name == "silver" { return .Some(Rgb { r: 176, g: 178, b: 182 }) }
+    if name == "gold" || name == "golden" { return .Some(Rgb { r: 190, g: 158, b: 86 }) }
+    if name == "sand" { return .Some(Rgb { r: 210, g: 194, b: 158 }) }
+    if name == "terracotta" { return .Some(Rgb { r: 180, g: 102, b: 72 }) }
+    .None
+}
+
+/// Parse a CSS-style colour: `#rgb`, `#rrggbb`, or a small named-colour table
+/// (white, black, grey/gray, red, brown, beige, terracotta, ...). `.None` for
+/// anything else.
+pub fn parse_colour(raw: str) -> Option<Rgb> {
+    let s = raw.trim().clone()
+    if s.len() == 0u64 { return .None }
+    if s.byte(0u64) == '#' {
+        if s.len() == 4u64 {
+            let r = hex_digit(s.byte(1u64))?
+            let g = hex_digit(s.byte(2u64))?
+            let b = hex_digit(s.byte(3u64))?
+            return .Some(Rgb { r: r * 17u8, g: g * 17u8, b: b * 17u8 })
+        }
+        if s.len() == 7u64 {
+            let r = hex_byte(s.byte(1u64), s.byte(2u64))?
+            let g = hex_byte(s.byte(3u64), s.byte(4u64))?
+            let b = hex_byte(s.byte(5u64), s.byte(6u64))?
+            return .Some(Rgb { r: r, g: g, b: b })
+        }
+        return .None
+    }
+    let low = std.text.lower(s.clone())
+    named_colour(std.text.replace(low, " ".clone(), "".clone()))
+}
+
+priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let a = hex_digit(hi)?
+    let b = hex_digit(lo)?
+    .Some(a * 16u8 + b)
+}
+
+/// Material-name → base colour table (Simple 3D Buildings / OSM values).
+pub fn material_colour_mat(mat: str) -> Option<Rgb> {
+    let low = std.text.lower(mat.trim().clone())
+    let s = std.text.replace(low, "-".clone(), "_".clone())
+    if s == "brick" || s == "bricks" || s == "red_brick" { return .Some(Rgb { r: 142, g: 78, b: 62 }) }
+    if s == "stone" || s == "sandstone" { return .Some(Rgb { r: 172, g: 162, b: 146 }) }
+    if s == "granite" { return .Some(Rgb { r: 150, g: 148, b: 146 }) }
+    if s == "concrete" || s == "cement" || s == "plaster" { return .Some(Rgb { r: 164, g: 162, b: 154 }) }
+    if s == "slate" { return .Some(Rgb { r: 96, g: 102, b: 112 }) }
+    if s == "copper" { return .Some(Rgb { r: 94, g: 140, b: 120 }) }
+    if s == "tile" || s == "tiles" || s == "roof_tiles" || s == "ceramic" { return .Some(Rgb { r: 166, g: 92, b: 64 }) }
+    if s == "terracotta" { return .Some(Rgb { r: 180, g: 104, b: 74 }) }
+    if s == "asphalt" || s == "bitumen" || s == "tar" { return .Some(Rgb { r: 74, g: 74, b: 76 }) }
+    if s == "metal" || s == "steel" || s == "tin" || s == "zinc" || s == "aluminium" || s == "aluminum" { return .Some(Rgb { r: 150, g: 156, b: 160 }) }
+    if s == "glass" { return .Some(Rgb { r: 122, g: 150, b: 168 }) }
+    if s == "wood" || s == "timber" || s == "planks" { return .Some(Rgb { r: 132, g: 98, b: 68 }) }
+    if s == "thatch" || s == "reed" { return .Some(Rgb { r: 168, g: 148, b: 100 }) }
+    if s == "gravel" { return .Some(Rgb { r: 142, g: 140, b: 134 }) }
+    if s == "marble" { return .Some(Rgb { r: 208, g: 202, b: 194 }) }
+    if s == "bamboo" { return .Some(Rgb { r: 176, g: 158, b: 98 }) }
+    .None
+}
+
+pub fn material_colour(raw: str) -> Option<Rgb> { material_colour_mat(raw) }
+
+/// HSL sanitiser: converts to HSL, clamps lightness into [0.10, 0.90] and
+/// saturation into [0.04, 0.85] (so near-black, near-white and neon colours
+/// stay readable in a lit scene), and converts back to sRGB. Pure.
+pub fn sanitise_colour(c: Rgb) -> Rgb {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let l = (mx + mn) * 0.5
+    let d = mx - mn
+    let s = if d == 0.0 { 0.0 } else { d / (1.0 - abs(2.0 * l - 1.0)) }
+    let mut_h = 0.0
+    if d != 0.0 {
+        if mx == r {
+            mut_h = ((g - b) / d) % 6.0
+        } else if mx == g {
+            mut_h = (b - r) / d + 2.0
+        } else {
+            mut_h = (r - g) / d + 4.0
+        }
+        mut_h = mut_h * 60.0
+        if mut_h < 0.0 { mut_h += 360.0 }
+    }
+    let l2 = std.f64.min(0.90, std.f64.max(0.10, l))
+    let s2 = if d == 0.0 { 0.0 } else { std.f64.min(0.85, std.f64.max(0.04, s)) }
+    // HSL → RGB
+    let c2 = (1.0 - abs(2.0 * l2 - 1.0)) * s2
+    let hp = mut_h / 60.0
+    let x = c2 * (1.0 - abs((hp % 2.0) - 1.0))
+    let mut_r = 0.0
+    let mut_g = 0.0
+    let mut_b = 0.0
+    if hp >= 0.0 && hp < 1.0 { mut_r = c2; mut_g = x }
+    else if hp >= 1.0 && hp < 2.0 { mut_r = x; mut_g = c2 }
+    else if hp >= 2.0 && hp < 3.0 { mut_g = c2; mut_b = x }
+    else if hp >= 3.0 && hp < 4.0 { mut_g = x; mut_b = c2 }
+    else if hp >= 4.0 && hp < 5.0 { mut_r = x; mut_b = c2 }
+    else { mut_r = c2; mut_b = x }
+    let m = l2 - c2 * 0.5
+    let r3 = clamp_u8((mut_r + m) * 255.0)
+    let g3 = clamp_u8((mut_g + m) * 255.0)
+    let b3 = clamp_u8((mut_b + m) * 255.0)
+    Rgb { r: r3, g: g3, b: b3 }
+}
+
+priv fn abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    let w = std.f64.floor(v + 0.5)
+    if w < 0.0 { return 0u8 }
+    if w > 255.0 { return 255u8 }
+    w.to_u8()
+}
+
+/// Wall colour from `building:colour` (parsed + sanitised) else
+/// `building:material` (table); `.None` when neither yields a colour.
+pub fn wall_colour_of(tags: [Tag]) -> Option<Rgb> {
+    let raw = tag_value(tags, "building:colour")
+    if raw is .Some(v) {
+        if parse_colour(v.clone()) is .Some(c) { return .Some(sanitise_colour(c)) }
+    }
+    let m = tag_value(tags, "building:material")
+    if m is .Some(v) {
+        if material_colour_mat(v.clone()) is .Some(c) { return .Some(sanitise_colour(c)) }
+    }
+    .None
+}
+
+/// Roof colour from `roof:colour` (parsed + sanitised) else `roof:material`
+/// (table); `.None` when neither yields a colour.
+pub fn roof_colour_of(tags: [Tag]) -> Option<Rgb> {
+    let raw = tag_value(tags, "roof:colour")
+    if raw is .Some(v) {
+        if parse_colour(v.clone()) is .Some(c) { return .Some(sanitise_colour(c)) }
+    }
+    let m = tag_value(tags, "roof:material")
+    if m is .Some(v) {
+        if material_colour_mat(v.clone()) is .Some(c) { return .Some(sanitise_colour(c)) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- aggregate
+
+/// Interpret OSM building tags into a `BldgTags` record. Unit-aware heights,
+/// levels, min_height, roof shape/direction, wall/roof colours, material and
+/// part/hide flags. Missing or invalid values become `.None` / `Unknown` /
+/// false — never traps.
+pub fn bldg_tags(tags: [Tag]) -> BldgTags {
+    let height_m: Option<f64> = match tag_value(tags, "height") {
+        .Some(v) => metres(v),
+        .None => .None
+    }
+    let levels: Option<u32> = match tag_value(tags, "building:levels") {
+        .Some(v) => levels_of(v),
+        .None => .None
+    }
+    let min_height_m: Option<f64> = match tag_value(tags, "min_height") {
+        .Some(v) => metres(v),
+        .None => .None
+    }
+    let roof = match tag_value(tags, "roof:shape") {
+        .Some(v) => roof_shape_of(v),
+        .None => RoofShape.Unknown
+    }
+    let roof_dir_deg: Option<f64> = match tag_value(tags, "roof:direction") {
+        .Some(v) => roof_direction_deg(v),
+        .None => .None
+    }
+    let material: Option<str> = match tag_value(tags, "building:material") {
+        .Some(v) => Option.Some(std.text.lower(v.trim().clone())),
+        .None => .None
+    }
+    let is_part = tag_value(tags, "building:part").is_some()
+    let hide_3d = match tag_value(tags, "hide_3d") {
+        .Some(v) => v == "yes" || v == "true" || v == "1"
+        .None => false
+    }
+    BldgTags {
+        height_m: height_m,
+        levels: levels,
+        min_height_m: min_height_m,
+        roof: roof,
+        roof_dir_deg: roof_dir_deg,
+        wall_colour: wall_colour_of(tags),
+        roof_colour: roof_colour_of(tags),
+        material: material,
+        is_part: is_part,
+        hide_3d: hide_3d,
+    }
+}
