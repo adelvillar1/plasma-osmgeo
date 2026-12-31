@@ -51,6 +51,7 @@ test "osmgeo bldgtags: roof shape vocabulary" {
     assert roof_shape_of("sawtooth".clone()) == RoofShape.Sawtooth
     assert roof_shape_of("saltbox".clone()) == RoofShape.Saltbox
     assert roof_shape_of("butterfly".clone()) == RoofShape.Butterfly
+    assert roof_shape_of("spire".clone()) == RoofShape.Spire
     assert roof_shape_of("fancy".clone()) == RoofShape.Unknown
     assert roof_shape_of("".clone()) == RoofShape.Unknown
 }

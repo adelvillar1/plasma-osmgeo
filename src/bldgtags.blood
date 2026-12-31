@@ -24,6 +24,7 @@ pub enum RoofShape {
     Sawtooth
     Saltbox
     Butterfly
+    Spire
     Unknown
 }
 
@@ -177,6 +178,7 @@ pub fn roof_shape_of(raw: str) -> RoofShape {
     if s == "sawtooth" { return RoofShape.Sawtooth }
     if s == "saltbox" || s == "salt_box" { return RoofShape.Saltbox }
     if s == "butterfly" { return RoofShape.Butterfly }
+    if s == "spire" || s == "steeple" { return RoofShape.Spire }
     RoofShape.Unknown
 }
 
