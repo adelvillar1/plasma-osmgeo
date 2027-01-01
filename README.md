@@ -7,7 +7,7 @@ with courtyard holes, wall/roof prism extrusion, road ribbons, and
 deterministic hash32 palette tints — without a renderer, network call, file
 effect, or three.js dependency.
 
-Status: **v0.2.0 — building tag interpretation (`src/bldgtags.blood`): unit-aware `metres` (m / ft / ft+in), `levels_of`, `roof_shape_of` (16 canonical roof forms), `roof_direction_deg` (compass + degrees), `parse_colour` (hex + named), `material_colour` table, HSL `sanitise_colour`, `wall_colour_of`/`roof_colour_of` fallbacks, aggregate `bldg_tags` (heights, roof shape/direction, colours, material, part/hide flags). v0.1.0** (Blood 0.0.19). Pure library (`namespace osmgeo`) on the
+Status: **v0.2.1 — `RoofShape.Spire` (`roof_shape_of("spire" | "steeple")`, 17 canonical roof forms). v0.2.0 — building tag interpretation (`src/bldgtags.blood`): unit-aware `metres` (m / ft / ft+in), `levels_of`, `roof_shape_of` (17 canonical roof forms), `roof_direction_deg` (compass + degrees), `parse_colour` (hex + named), `material_colour` table, HSL `sanitise_colour`, `wall_colour_of`/`roof_colour_of` fallbacks, aggregate `bldg_tags` (heights, roof shape/direction, colours, material, part/hide flags). v0.1.0** (Blood 0.0.19). Pure library (`namespace osmgeo`) on the
 `geom` and `geodesy` packages; no `needs`, no IO, no network, no panics. Ports
 the pure parts of the reference `src/osm.ts` (Overpass query shape, `parseStructures`,
 `heightOf`, `hash32`/`TINTS`, `ROAD_WIDTH`, `local()` projection, prism/road
@@ -134,6 +134,32 @@ Coordinates:
 - **Building type defaults other than the reference table** fall through to
   `default_height_m` (9 m by default), as in `heightOf`.
 
+## Building tags (`src/bldgtags.blood`, v0.2.0 / v0.2.1)
+
+Neutral interpretation of raw OSM building tags — unit-aware heights, roof shape/direction,
+colour/material tables with an HSL sanitiser — without any renderer or policy:
+
+- `metres(raw: str) -> Option<f64>` — `m`, `ft`, `ft'in"` (feet-and-inches) to metres.
+- `levels_of(raw: str) -> Option<u32>` — `building:levels` as a level count (>= 1).
+- `roof_shape_of(raw: str) -> RoofShape` — the 17 canonical forms of
+  `RoofShape { Flat, Gable, Hip, HalfHip, Pyramid, Skillion, Gambrel, Mansard, Round, Dome,
+  Onion, Cone, Sawtooth, Saltbox, Butterfly, Spire, Unknown }`; v0.2.1 maps `spire`/`steeple`
+  to `Spire`.
+- `roof_direction_deg(raw: str) -> Option<f64>` — compass names or degrees clockwise from north.
+- `parse_colour(raw: str) -> Option<Rgb>` — `#rgb`/`#rrggbb` hex and named colours
+  (`Rgb { r: u8, g: u8, b: u8 }`).
+- `material_colour(raw: str) -> Option<Rgb>` / `material_colour_mat(mat: str) -> Option<Rgb>` —
+  material-name colour table (brick, slate, copper, …).
+- `sanitise_colour(c: Rgb) -> Rgb` — HSL clamp into the renderable range.
+- `wall_colour_of(tags: [Tag]) -> Option<Rgb>`, `roof_colour_of(tags: [Tag]) -> Option<Rgb>` —
+  tag-derived colour fallbacks (`building:colour`/`building:material` and
+  `roof:colour`/`roof:material`).
+- `BldgTags { height_m, levels, min_height_m, roof, roof_dir_deg, wall_colour, roof_colour,
+  material, is_part, hide_3d }` + `bldg_tags(tags: [Tag]) -> BldgTags` — the aggregate record.
+
+`tests/bldgtags_tests.blood` holds 6 unit tests for these (unit conversion, levels, roof
+shapes incl. `Spire`, direction, colour parsing/material table/HSL clamp, aggregate flags).
+
 ## Non-goals
 
 Rendering, three.js/micro3d types or shaders, facade/window canvas textures,
@@ -194,11 +220,13 @@ test "readme example" {
 
 ```sh
 blood check .    # ok: check
-blood test .     # ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+blood test .     # ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
 ```
 
 `tests/osmgeo_tests.blood` contains 24 tests (23 plain + 1 seeded `std.Tape`
-property test) covering:
+property test) covering the v0.1.0 parse/geometry surface, and `tests/bldgtags_tests.blood`
+holds 6 more for the v0.2.0/0.2.1 building tags (30 tests total):
+
 
 - Overpass QL query strings (building + road regex, bbox order).
 - Fixture parsing: `chicago_block.json` (6 building ways, 2 roads, ignored
